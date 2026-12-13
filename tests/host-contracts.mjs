@@ -1,17 +1,31 @@
 import assert from 'node:assert/strict'
 import { Context } from '@deepseek-ai/cordis'
 import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
-import SessionStore from '@deepseek-ai/dsh-session'
+import { SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SessionQueryEngine from '@deepseek-ai/dsh-session-query'
+import SessionStore from '@deepseek-ai/dsh-session-store'
 import { apply } from '../lib/index.js'
 
 class LocalSessionQuery extends SessionQueryEngine {}
 
 const ctx = new Context()
+const dataService = await ctx.plugin(PersistedSessionDataService)
 const store = await ctx.plugin(SessionStore)
+const projections = await ctx.plugin(SessionProjectionRegistry)
 const query = await ctx.plugin(LocalSessionQuery)
 try {
-  const target = ctx.sessions.create(undefined, { cwd: process.cwd() })
+  const data = await ctx.sessionData.create({
+    version: SESSION_FORMAT_VERSION,
+    id: 'host-contract-target',
+    createdAt: Date.now(),
+    isSeeded: false,
+    cwd: process.cwd(),
+  })
+  const target = ctx.sessions.prepare(data, { mode: 'create' })
+  ctx.sessions.enter(target)
+  ctx.sessions.announce(target)
   const userSeq = target.append('user/message', createUserMessage({
     content: [{ type: 'text', text: '真实宿主的用户提问' }],
     source: { kind: 'user' },
@@ -50,22 +64,27 @@ try {
   assert.deepEqual(tail.messages.map(messageFields), [assistant])
   assert.equal(tail.truncated, true)
 
+  // DSH 0.3+: `modelController.catalog()` replaces removed `sessionController.modelCatalog()`.
   let promptCalls = 0
+  const catalog03 = {
+    default: { provider: 'fixture', model: 'fixture' },
+    groups: [{ id: 'fixture', models: [{ id: 'fixture', name: 'Fixture 0.3' }] }],
+  }
   apply({
     tools: { register: tool => tools.set(tool.name, tool) },
     sessions: ctx.sessions,
     sessionQuery: ctx.sessionQuery,
-    get: () => undefined,
+    get: name => name === 'modelController' ? { catalog: async () => catalog03 } : undefined,
     agents: { get: () => undefined },
     sessionController: {
-      modelCatalog: async () => ({
-        default: { provider: 'fixture', model: 'fixture' },
-        groups: [{ id: 'fixture', models: [{ id: 'fixture' }] }],
-      }),
       create: async () => ({ sessionId: 'already-created' }),
       prompt: async () => { promptCalls++ },
     },
   })
+  const listedModels = await tools.get('session_models').execute({}, exec)
+  assert.equal(listedModels.total, 1)
+  assert.equal(listedModels.models[0].name, 'Fixture 0.3')
+
   const failure = await tools.get('session_create').execute({
     provider: 'fixture', model: 'fixture', message: '首条任务',
   }, { ...exec, callId: 'setup-regression' })
@@ -74,6 +93,53 @@ try {
   assert.equal(failure.delivered, false)
   assert.match(failure.failure, /No live Agent/)
   assert.equal(promptCalls, 0)
+
+  // Legacy 0.2.x fallback: still works when `modelController` is absent and `sessionController.modelCatalog` exists.
+  apply({
+    tools: { register: tool => tools.set(tool.name, tool) },
+    sessions: ctx.sessions,
+    sessionQuery: ctx.sessionQuery,
+    get: () => undefined,
+    agents: { get: () => undefined },
+    sessionController: {
+      modelCatalog: async () => ({
+        default: { provider: 'legacy', model: 'legacy-m' },
+        groups: [{ id: 'legacy', models: [{ id: 'legacy-m' }] }],
+      }),
+    },
+  })
+  const legacyModels = await tools.get('session_models').execute({}, exec)
+  assert.equal(legacyModels.default.provider, 'legacy')
+
+  // DSH 0.3+ projections: `getProjections` (live) and `getProjectionsFromCache` (cold),
+  // plus default exclusion of `origin: 'side'` sidechat conversations.
+  apply({
+    tools: { register: tool => tools.set(tool.name, tool) },
+    sessions: { list: () => [target] },
+    sessionQuery: {
+      listSessions: async () => [
+        { header: { id: target.id, createdAt: 10, cwd: process.cwd() } },
+        { header: { id: 'cold-plain', createdAt: 15, cwd: process.cwd() } },
+        { header: { id: 'cold-side', createdAt: 20, cwd: process.cwd(), origin: 'side' } },
+      ],
+    },
+    get: name => name === 'sessionProjections'
+      ? {
+        getProjections: session => session === target ? { values: { title: '在线标题' } } : undefined,
+        getProjectionsFromCache: header => header.id === 'cold-plain' ? { values: { title: '冷会话标题' } } : undefined,
+      }
+      : undefined,
+    agents: { get: () => undefined },
+    sessionController: {},
+  })
+  const listed = await tools.get('session_list').execute({}, exec)
+  assert.deepEqual(
+    listed.sessions.map(({ sessionId, title, delegated }) => ({ sessionId, title, delegated })),
+    [
+      { sessionId: target.id, title: '在线标题', delegated: undefined },
+      { sessionId: 'cold-plain', title: '冷会话标题', delegated: undefined },
+    ],
+  )
 
   const requests = []
   const agent = { session: target }
@@ -104,7 +170,9 @@ try {
   }
 } finally {
   await query.dispose()
+  await projections.dispose()
   await store.dispose()
+  await dataService.dispose()
 }
 
 console.log('host contracts: all assertions passed')

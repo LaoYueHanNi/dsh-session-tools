@@ -162,7 +162,7 @@ interface SessionHeaderLike {
   readonly id: string
   readonly createdAt: number
   readonly cwd?: string
-  readonly origin?: 'subagent'
+  readonly origin?: string
 }
 
 /** One listed logical Session, reduced to the header these tools need. */
@@ -202,6 +202,47 @@ interface ModelRoute {
   readonly reasoningEffort?: string
 }
 
+/** Reasoning effort metadata for one catalog model entry. */
+interface ModelCatalogEffortLike {
+  readonly id: string
+}
+
+/** One catalog model entry across DSH 0.2 (`sessionController.modelCatalog`) and 0.3 (`modelController.catalog`). */
+interface ModelCatalogEntryLike {
+  readonly id: string
+  readonly name?: string
+  readonly reasoning?: {
+    readonly efforts?: readonly ModelCatalogEffortLike[]
+    readonly defaultEffort?: string
+  }
+}
+
+/** One provider group inside the Host model catalog. */
+interface ModelCatalogGroupLike {
+  readonly id: string
+  readonly models: readonly ModelCatalogEntryLike[]
+}
+
+/** Minimal Host model catalog returned by `ctx.modelController.catalog()` (0.3+) or `ctx.sessionController.modelCatalog()` (0.2.x). */
+interface ModelCatalogLike {
+  readonly default: {
+    readonly provider: string
+    readonly model: string
+    readonly reasoningEffort?: string
+  }
+  readonly groups: readonly ModelCatalogGroupLike[]
+}
+
+/** Minimal 0.3+ `ctx.modelController` service shape. */
+interface ModelControllerLike {
+  catalog(): Promise<ModelCatalogLike>
+}
+
+/** Legacy 0.2.x `ctx.sessionController.modelCatalog` fallback shape. */
+interface LegacyModelCatalogHost {
+  modelCatalog?: () => Promise<ModelCatalogLike>
+}
+
 /** One declared Agent preset, reduced to the display facts this plugin reads. */
 interface PresetLike {
   readonly id: string
@@ -229,14 +270,16 @@ interface KnownDirectory {
   readonly title?: string
 }
 
-/** Projection reader used to answer display titles. */
+/** Projection reader used to answer display titles (supports 0.3 `getProjections`/`getProjectionsFromCache` and 0.2 `snapshot`). */
 interface ProjectionsLike {
-  snapshot(session: unknown, keys: readonly string[]): { readonly values?: ProjectionValues } | undefined
+  getProjections?(session: unknown, keys: readonly string[]): { readonly values?: ProjectionValues } | undefined
+  getProjectionsFromCache?(header: unknown, keys: readonly string[]): { readonly values?: ProjectionValues } | undefined
+  snapshot?(session: unknown, keys: readonly string[]): { readonly values?: ProjectionValues } | undefined
 }
 
-/** Durable projection cache reader for cold Sessions. */
+/** Legacy 0.2 durable projection cache reader for cold Sessions. */
 interface ProjectionCacheLike {
-  cachedSnapshot(header: unknown, keys: readonly string[]): { readonly values?: ProjectionValues } | undefined
+  cachedSnapshot?(header: unknown, keys: readonly string[]): { readonly values?: ProjectionValues } | undefined
 }
 
 /** The projection keys a display title is answered from. */
@@ -281,7 +324,7 @@ type Resolution =
   | { readonly kind: 'missing'; readonly candidates: readonly SessionRecordLike[] }
 
 /**
- * Register all four tools for the lifetime of the plugin fiber.
+ * Register all six tools for the lifetime of the plugin fiber.
  * @param ctx - Host context.
  */
 export function apply(ctx: Context): void {
@@ -397,9 +440,9 @@ export function apply(ctx: Context): void {
     isConcurrencySafe: () => true,
     presentCall: () => ({ card: 'generic', title: '查看可用模型', kind: 'read' }),
     async execute() {
-      let catalog: Awaited<ReturnType<Context['sessionController']['modelCatalog']>>
+      let catalog: ModelCatalogLike
       try {
-        catalog = await ctx.sessionController.modelCatalog()
+        catalog = await readModelCatalog(ctx)
       } catch (error: unknown) {
         throw new Error(`session_models cannot read the model catalog: ${error instanceof Error ? error.message : String(error)}`)
       }
@@ -993,10 +1036,28 @@ function requestedModelRoute(input: { provider?: unknown, model?: unknown, reaso
  * @param route - caller-requested provider and model.
  * @returns the route to record, with the effort completed when known.
  */
+/**
+ * Read the Host model catalog across DSH 0.3+ (`ctx.modelController.catalog()`)
+ * and 0.2.x (`ctx.sessionController.modelCatalog()`).
+ * @param ctx - Host context.
+ * @returns the live model catalog snapshot.
+ */
+async function readModelCatalog(ctx: Context): Promise<ModelCatalogLike> {
+  const controller = ctx.get('modelController') as ModelControllerLike | undefined
+  if (typeof controller?.catalog === 'function') {
+    return await controller.catalog()
+  }
+  const legacy = ctx.sessionController as unknown as LegacyModelCatalogHost | undefined
+  if (typeof legacy?.modelCatalog === 'function') {
+    return await legacy.modelCatalog()
+  }
+  throw new Error('neither modelController.catalog() nor sessionController.modelCatalog() is available on this Host')
+}
+
 async function resolveModelRoute(ctx: Context, route: ModelRoute): Promise<ModelRoute> {
-  let catalog: Awaited<ReturnType<Context['sessionController']['modelCatalog']>>
+  let catalog: ModelCatalogLike
   try {
-    catalog = await ctx.sessionController.modelCatalog()
+    catalog = await readModelCatalog(ctx)
   } catch (error: unknown) {
     throw new Error(`session_create cannot read the model catalog: ${error instanceof Error ? error.message : String(error)}`)
   }
@@ -1445,6 +1506,7 @@ async function collectSessions(ctx: Context, exec: ExecLike, query: string): Pro
   for (const record of records) {
     const { header } = record
     if (self !== undefined && header.id === self) continue
+    if (header.origin === 'side') continue
     const row: SessionRow = {
       sessionId: header.id,
       title: labels.get(header.id) ?? header.id,
@@ -1489,9 +1551,15 @@ function projectedTitles(ctx: Context, records: readonly SessionRecordLike[]): M
     const session = attached.get(record.header.id)
     let snapshot
     try {
-      snapshot = session !== undefined && projections !== undefined
-        ? projections.snapshot(session, keys)
-        : cache?.cachedSnapshot(record.header, keys)
+      if (session !== undefined && projections !== undefined) {
+        snapshot = typeof projections.getProjections === 'function'
+          ? projections.getProjections(session, keys)
+          : projections.snapshot?.(session, keys)
+      } else {
+        snapshot = typeof projections?.getProjectionsFromCache === 'function'
+          ? projections.getProjectionsFromCache(record.header, keys)
+          : cache?.cachedSnapshot?.(record.header, keys)
+      }
     } catch {
       // A projection that cannot answer for this Session keeps the id as its title.
       snapshot = undefined

@@ -376,7 +376,7 @@ async function sessionOptions(ctx: Scope, sessionId: string, signal: AbortSignal
   const rows: PickerOption[] = []
   for (const id of snapshot.ids) {
     const row = snapshot.byId?.[id]
-    if (row === undefined || id === sessionId || row.origin === 'subagent' || row.blank !== false || archived.has(id)) continue
+    if (row === undefined || id === sessionId || row.origin === 'subagent' || row.origin === 'side' || row.blank !== false || archived.has(id)) continue
     const title = typeof row.title === 'string' && row.title.trim() !== ''
       ? row.title : typeof row.displayTitle === 'string' && row.displayTitle !== '' ? row.displayTitle : t('untitled')
     const label = title.length <= MAX_ROW_TITLE ? title : `${title.slice(0, MAX_ROW_TITLE)}…`

@@ -26,10 +26,11 @@ Object.assign(byId, {
   self: { id: 'self', title: 'Self', blank: false },
   archived: { id: 'archived', title: 'Archived', blank: false },
   child: { id: 'child', title: 'Child', blank: false, origin: 'subagent' },
+  side: { id: 'side', title: 'Side', blank: false, origin: 'side' },
   blank: { id: 'blank', displayTitle: 'Blank', blank: true },
   retained: { id: 'retained', title: 'Not in catalog', blank: false },
 })
-ids.push('self', 'archived', 'child', 'blank')
+ids.push('self', 'archived', 'child', 'side', 'blank')
 let workspace = { phase: 'ready', archivedSessionIds: ['archived'] }
 let catalog = { ids, byId, phase: 'ready', projectionsBySession: {} }
 const ctx = {
@@ -49,7 +50,7 @@ assert.equal(options.length, 70)
 // rc.5 popup substring search examines label and detail.
 assert.match(options.find(row => row.id === 'session-069').detail, /session-069/)
 assert.match(options.find(row => row.id === 'session-069').detail, /unique-ending/)
-for (const excluded of ['self', 'archived', 'child', 'blank', 'retained']) {
+for (const excluded of ['self', 'archived', 'child', 'side', 'blank', 'retained']) {
   assert.equal(options.some(row => row.id === excluded), false)
 }
 workspace = { phase: 'pending', archivedSessionIds: [] }
