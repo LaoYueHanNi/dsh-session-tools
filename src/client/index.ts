@@ -28,6 +28,7 @@ import type { Context as ClientContext } from '@deepseek-ai/cordis'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { DEFAULT_HIDE_IN_PRESETS } from '../types.ts'
 import { IncomingHandoff, isHandoffRequest, mountIncomingHandoffStyle, registerHandoffCards, SessionName } from './handoff-cards.tsx'
+import { registerClientExtensions } from './extensions.tsx'
 
 /**
  * The narrow service surface this bundle touches, declared structurally so the
@@ -58,8 +59,10 @@ interface SessionSummaryLike {
   readonly displayTitle?: unknown
   readonly blank?: unknown
   readonly origin?: unknown
+  readonly running?: unknown
   readonly updatedAt?: unknown
   readonly createdAt?: unknown
+  readonly retainedBy?: Readonly<Record<string, unknown>> | null
   readonly projectionValues?: { readonly agentPreset?: unknown } | null
 }
 
@@ -85,6 +88,13 @@ interface AgentPresetsRemote {
 interface SessionIndex {
   getSnapshot(): { readonly ids?: readonly string[], readonly byId?: Record<string, SessionSummaryLike>, readonly phase?: string } | null | undefined
   subscribe?(listener: () => void): () => void
+}
+
+interface WorkspaceSummaryLike {
+  readonly workspaceId?: string
+  readonly path?: string
+  readonly title?: string
+  readonly sessionIds?: readonly string[]
 }
 
 interface SessionScope {
@@ -115,7 +125,16 @@ type Scope = ClientContext & {
   slots: SlotsService
   sessions: SessionsService
   conversation: ConversationService
-  workspaces: { readonly list: { getSnapshot(): { readonly archivedSessionIds?: readonly string[], readonly phase?: string } } }
+  workspaces: {
+    readonly list: {
+      getSnapshot(): {
+        readonly items?: readonly WorkspaceSummaryLike[]
+        readonly archivedSessionIds?: readonly string[]
+        readonly phase?: string
+      }
+      subscribe?(listener: () => void): () => void
+    }
+  }
   remote?: { readonly agentPresets?: AgentPresetsRemote }
   inputTriggers?: InputTriggersService
   commandUi?: CommandsService
@@ -160,6 +179,17 @@ const STRINGS = {
     'untitled': 'Untitled Session',
     'marker.wrap': 'Target session: {}',
     'badge.prefix': 'Message from',
+    'badge.running': 'Running',
+    'group.current': 'Current workspace',
+    'group.other': 'Other Sessions',
+    'chip.target': 'Target session: {name}',
+    'contextMenu.message': 'Message this Session',
+    'selection.forward': 'Send to Session',
+    'panel.handoffs': 'Session handoffs',
+    'panel.handoff.created': 'Session created and task handed off',
+    'panel.handoff.forked': 'Session forked and task handed off',
+    'panel.handoff.sent': 'Message handed off',
+    'panel.handoff.sentCount': '{} messages handed off',
     'handoff.incoming': 'Received a session message',
     'handoff.from.lead': 'Received from',
     'handoff.created': 'Session created',
@@ -170,6 +200,7 @@ const STRINGS = {
     'card.newSession': 'New Session',
     'card.accepted': 'Message accepted',
     'card.created': 'Session created · First message accepted',
+    'card.forked': 'Session forked · First message accepted',
     'card.open': 'Open {name}',
     'notice.prefix': 'Session message: {}',
     'time.now': 'now',
@@ -183,6 +214,17 @@ const STRINGS = {
     'untitled': '未命名会话',
     'marker.wrap': '目标会话：{}',
     'badge.prefix': '收到消息，来自',
+    'badge.running': '运行中',
+    'group.current': '当前工作区',
+    'group.other': '其他会话',
+    'chip.target': '目标会话：{name}',
+    'contextMenu.message': '向此会话发消息',
+    'selection.forward': '发给其他会话',
+    'panel.handoffs': '跨会话交接',
+    'panel.handoff.created': '已创建会话并投递任务',
+    'panel.handoff.forked': '已分叉会话并投递任务',
+    'panel.handoff.sent': '已投递消息',
+    'panel.handoff.sentCount': '已投递 {} 条消息',
     'handoff.incoming': '收到会话消息',
     'handoff.from.lead': '接收自',
     'handoff.created': '会话已创建',
@@ -193,6 +235,7 @@ const STRINGS = {
     'card.newSession': '新会话',
     'card.accepted': '投递已受理',
     'card.created': '会话已创建 · 首条消息已受理',
+    'card.forked': '会话已分叉 · 首条消息已受理',
     'card.open': '打开 {name}',
     'notice.prefix': '会话消息：{}',
     'time.now': '刚刚',
@@ -234,7 +277,9 @@ const chipTitles = new Map<string, string>()
 interface PickerOption {
   readonly id: string
   readonly label: string
+  readonly badge?: string
   readonly detail?: string
+  readonly group?: { readonly name: string; readonly label: string }
 }
 
 /**
@@ -382,21 +427,36 @@ function relativeTime(timestamp: unknown): string {
  * Build picker rows from the rc.5 catalog and archive metadata. The popup
  * filters these rows locally, so include the complete Host catalog and put
  * the unabridged title and ID in the searchable detail field.
+ * When Workspace membership is present, group rows by Workspace (putting the
+ * asking Session's Workspace first) and badge running targets.
  * Blank Sessions are intentionally omitted: they are reusable sidebar drafts.
  * @param ctx - client root context.
  * @param sessionId - asking Session.
  * @param signal - popup cancellation.
- * @returns sendable picker options in Host catalog order.
+ * @returns sendable picker options, current Workspace first when grouped.
  */
 async function sessionOptions(ctx: Scope, sessionId: string, signal: AbortSignal): Promise<PickerOption[]> {
   signal.throwIfAborted()
-  const snapshot = ctx.sessions.list.getSnapshot()
-  const workspace = ctx.workspaces.list.getSnapshot()
+  const snapshot = ctx.sessions?.list?.getSnapshot()
+  const workspace = ctx.workspaces?.list?.getSnapshot()
   // Archive membership is authoritative only after its baseline is ready.
-  if (snapshot?.phase !== 'ready' || workspace.phase !== 'ready'
+  if (snapshot?.phase !== 'ready' || workspace?.phase !== 'ready'
     || !Array.isArray(snapshot.ids) || !Array.isArray(workspace.archivedSessionIds)) return []
   const archived = new Set(workspace.archivedSessionIds)
-  const rows: PickerOption[] = []
+  const workspaces = Array.isArray(workspace.items) ? workspace.items : []
+  const workspaceBySession = new Map<string, WorkspaceSummaryLike>()
+  for (const item of workspaces) {
+    if (Array.isArray(item.sessionIds)) {
+      for (const memberId of item.sessionIds) {
+        if (!workspaceBySession.has(memberId)) workspaceBySession.set(memberId, item)
+      }
+    }
+  }
+  const currentWorkspace = workspaceBySession.get(sessionId)
+  const useGroups = workspaces.length > 0
+  const currentGroupRows: PickerOption[] = []
+  const otherRows: PickerOption[] = []
+
   for (const id of snapshot.ids) {
     const row = snapshot.byId?.[id]
     if (row === undefined || id === sessionId || row.origin === 'subagent' || row.origin === 'side' || row.blank !== false || archived.has(id)) continue
@@ -405,9 +465,39 @@ async function sessionOptions(ctx: Scope, sessionId: string, signal: AbortSignal
     const label = title.length <= MAX_ROW_TITLE ? title : `${title.slice(0, MAX_ROW_TITLE)}…`
     const detail = [title, id, lastSegment(row.cwd), relativeTime(row.updatedAt)]
       .filter(part => part !== '').join(' · ')
-    rows.push({ id, label, detail })
+    const badge = row.running === true ? t('badge.running') : undefined
+    const ownerWs = workspaceBySession.get(id)
+    const isCurrentWs = currentWorkspace !== undefined && ownerWs !== undefined
+      && ownerWs.workspaceId !== undefined && ownerWs.workspaceId === currentWorkspace.workspaceId
+    let group: { readonly name: string; readonly label: string } | undefined
+    if (useGroups) {
+      if (isCurrentWs) {
+        const wsName = ownerWs.title?.trim() || lastSegment(ownerWs.path)
+        group = {
+          name: 'current',
+          label: wsName !== '' ? `${t('group.current')} · ${wsName}` : t('group.current'),
+        }
+      } else if (ownerWs !== undefined) {
+        const wsName = ownerWs.title?.trim() || lastSegment(ownerWs.path) || ownerWs.workspaceId || t('group.other')
+        group = {
+          name: `ws:${ownerWs.workspaceId ?? wsName}`,
+          label: wsName,
+        }
+      } else {
+        group = { name: 'other', label: t('group.other') }
+      }
+    }
+    const option: PickerOption = {
+      id,
+      label,
+      detail,
+      ...(badge === undefined ? {} : { badge }),
+      ...(group === undefined ? {} : { group }),
+    }
+    if (isCurrentWs) currentGroupRows.push(option)
+    else otherRows.push(option)
   }
-  return rows
+  return [...currentGroupRows, ...otherRows]
 }
 
 /**
@@ -649,6 +739,19 @@ export function apply(ctx: Scope, config?: SyncedConfig): void {
     typed.effect?.(() => typed.inputTriggers?.registerSource(chipSource), 'session-tools-client: target chip source')
   })
 
+  const buildPopupSpec = () => ({
+    searchLabels: () => ({
+      placeholder: t('search.placeholder'),
+      empty: t('search.empty'),
+      noResults: t('search.noResults'),
+    }),
+    options: (session: { readonly sessionId: string }, signal: AbortSignal) =>
+      sessionOptions(ctx, session.sessionId, signal),
+    onSelect: (option: PickerOption, session: { readonly sessionId: string }) => {
+      fillComposer(ctx, session.sessionId, option)
+    },
+  })
+
   ctx.inject(['commandUi', 'workspaces'], (scope) => {
     const typed = scope as Scope
     // A client-owned command, so this row exists without a Host command
@@ -666,17 +769,18 @@ export function apply(ctx: Scope, config?: SyncedConfig): void {
       available: (session: { readonly sessionId: string }) => available(session.sessionId),
       ui: {
         kind: 'popupSelect',
-        searchLabels: () => ({
-          placeholder: t('search.placeholder'),
-          empty: t('search.empty'),
-          noResults: t('search.noResults'),
-        }),
-        options: (session: { readonly sessionId: string }, signal: AbortSignal) =>
-          sessionOptions(typed, session.sessionId, signal),
-        onSelect: (option: PickerOption, session: { readonly sessionId: string }) => {
-          fillComposer(typed, session.sessionId, option)
-        },
+        ...buildPopupSpec(),
       },
     }), 'session-tools-client: /session-msg picker')
+  })
+
+  registerClientExtensions(ctx, {
+    namespace: NS,
+    t,
+    icon: SessionToolIcon,
+    chipTitles,
+    isAvailable: available,
+    fillComposer: (sessionId, option) => fillComposer(ctx, sessionId, option),
+    buildPopupSpec,
   })
 }

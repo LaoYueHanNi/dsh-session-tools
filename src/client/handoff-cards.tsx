@@ -5,12 +5,13 @@ import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 
-interface Receipt {
+export interface Receipt {
   readonly callId: string
   readonly seq: number
   readonly sessionId: SessionId
   readonly title?: string
   readonly created: boolean
+  readonly forked?: boolean
 }
 
 type OpenSession = (id: SessionId) => void
@@ -126,11 +127,27 @@ function collectReceipts(block: ToolCallBlock, receipts: Receipt[]): void {
         sessionId: value.sessionId as SessionId,
         ...('title' in value && typeof value.title === 'string' && value.title.trim() !== '' ? { title: value.title } : {}),
         created,
+        ...('forkedFrom' in value && typeof value.forkedFrom === 'string' && value.forkedFrom.trim() !== '' ? { forked: true } : {}),
       })
       break
     }
   }
   for (const child of block.subCalls) collectReceipts(child, receipts)
+}
+
+/**
+ * Collect every accepted handoff receipt recorded anywhere in one chat snapshot,
+ * ordered by sequence number ascending. Used by the Session panel activity tracker.
+ * @param snapshot - current chat snapshot for one Session.
+ * @returns accepted receipts in chronological sequence order.
+ */
+export function collectAllReceipts(snapshot: ChatSnapshot | undefined): Receipt[] {
+  const receipts: Receipt[] = []
+  if (snapshot === undefined) return receipts
+  for (const node of snapshot.nodes.values() as Iterable<ChatNode>) {
+    if (node.kind === 'tool-call') collectReceipts(node.data.root, receipts)
+  }
+  return receipts.sort((left, right) => left.seq - right.seq)
 }
 
 function receiptsForTurn(snapshot: ChatSnapshot | undefined, turn: number): Receipt[] {
@@ -240,7 +257,7 @@ function HandoffCards({ turn, chat, openSession, t }: CardProps) {
       {receipts.map(receipt => {
         const name = receipt.title ?? t(receipt.created ? 'card.newSession' : 'card.session')
         const openLabel = t('card.open', { name })
-        const status = t(receipt.created ? 'card.created' : 'card.accepted')
+        const status = t(receipt.forked ? 'card.forked' : receipt.created ? 'card.created' : 'card.accepted')
         return (
           <button key={receipt.callId} type="button" style={cardStyle}
             aria-label={`${openLabel} · ${status}`}
