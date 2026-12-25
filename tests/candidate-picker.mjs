@@ -71,11 +71,12 @@ const archive = []
 const host = {
   tools: { register: tool => hostTools.set(tool.name, tool) },
   sessionQuery: { listSessions: async () => records, readSurface: async () => { readCount++; throw Error('unexpected read') } },
-  sessions: { list: () => [] }, agents: { get: () => undefined },
+  sessions: { list: () => [] }, agents: { get: () => undefined, list: () => [] },
+  on: () => () => {}, effect: execute => { execute() }, logger: { warn: () => {} },
   get: key => key === 'workspaceRegistry' ? { archivedSessionIds: archive } : undefined,
   sessionController: { prompt: async () => ({ accepted: true }) },
 }
-applyHost(host)
+applyHost(host, { hideInPresets: { get: () => [] } })
 const exec = { callId: 'candidate-test', signal: new AbortController().signal, agent: { session: { id: 'self' } } }
 archive.push('selected')
 const listing = await hostTools.get('session_list').execute({}, exec)
@@ -88,4 +89,3 @@ await assert.rejects(hostTools.get('session_send').execute({ target: 'self', mes
 assert.equal((await hostTools.get('session_send').execute({ target: 'blank', message: 'x' }, exec)).accepted, true)
 assert.equal(readCount, 0)
 console.log('candidate picker: all assertions passed')
-

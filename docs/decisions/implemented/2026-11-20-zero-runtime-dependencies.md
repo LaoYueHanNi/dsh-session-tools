@@ -10,6 +10,9 @@ Host 半使用的平台能力（`ctx.tools`、`ctx.sessionController`、`ctx.ses
 
 ## Decision
 
+> [!NOTE]
+> 本决策中的「`package.json` 里没有 `dependencies`、`peerDependencies`、`optionalDependencies` 三节中的任何一项」已于 2026-12-14 由 [DR: 按 Agent 预设隐藏会话工具与 `/session-msg`](../implemented/2026-12-14-preset-gated-session-tools.md) 取代：新增 peer 依赖 `@deepseek-ai/schemastery`（`>=3.20.0 <4`），用于声明插件的 `Config` schema。其余内容——平台包只以 `import type` 出现、`ctx.get(name)` 配合插件侧最小结构接口——仍然生效。
+
 `package.json` 里没有 `dependencies`、`peerDependencies`、`optionalDependencies` 三节中的任何一项。所有平台包只出现在 `devDependencies`，且源码里一律写成 `import type {} from '…'`（纯声明合并）或 `import type { X } from '…'`（取类型）。Client 半只保留一处运行时 import：`import React from 'react'`，它由 web shell 的冻结模块表通过 loader 注入的 `require` 解析，`tsdown.config.ts` 的 `PLATFORM_MODULES` 里明确列出。Host 半不 import 任何平台包；它使用的 Node 内置模块（目前只有 `node:fs/promises` 的 `stat`，见 [cwd 口语名解析](../implemented/2026-11-20-cwd-spoken-name-resolution.md)）不参与依赖解析，不改变本决策。
 
 需要平台对象时（`workspaceRegistry`、`sessionProjections`、`sessionProjectionCache`、`sessionTitle`）一律走 `ctx.get(name)` 并在插件侧声明最小结构接口，避免为拿类型而引入运行时代码。

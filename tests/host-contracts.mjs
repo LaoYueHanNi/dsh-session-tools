@@ -10,6 +10,15 @@ import { apply } from '../lib/index.js'
 
 class LocalSessionQuery extends SessionQueryEngine {}
 
+/** Host double pieces every `apply()` call needs for the preset gate; no Agent here is ever hidden. */
+const gate = {
+  on: () => () => {},
+  effect: execute => { execute() },
+  logger: { warn: () => {} },
+  agents: { get: () => undefined, list: () => [] },
+  config: { hideInPresets: { get: () => [] } },
+}
+
 const ctx = new Context()
 const dataService = await ctx.plugin(PersistedSessionDataService)
 const store = await ctx.plugin(SessionStore)
@@ -45,11 +54,12 @@ try {
 
   const tools = new Map()
   apply({
+    ...gate,
     tools: { register: tool => tools.set(tool.name, tool) },
     sessions: ctx.sessions,
     sessionQuery: ctx.sessionQuery,
     get: () => undefined,
-  })
+  }, gate.config)
   const read = tools.get('session_read')
   const exec = { signal: new AbortController().signal }
   const both = await read.execute({ target: target.id }, exec)
@@ -71,16 +81,17 @@ try {
     groups: [{ id: 'fixture', models: [{ id: 'fixture', name: 'Fixture 0.3' }] }],
   }
   apply({
+    ...gate,
     tools: { register: tool => tools.set(tool.name, tool) },
     sessions: ctx.sessions,
     sessionQuery: ctx.sessionQuery,
     get: name => name === 'modelController' ? { catalog: async () => catalog03 } : undefined,
-    agents: { get: () => undefined },
+    agents: { get: () => undefined, list: () => [] },
     sessionController: {
       create: async () => ({ sessionId: 'already-created' }),
       prompt: async () => { promptCalls++ },
     },
-  })
+  }, gate.config)
   const listedModels = await tools.get('session_models').execute({}, exec)
   assert.equal(listedModels.total, 1)
   assert.equal(listedModels.models[0].name, 'Fixture 0.3')
@@ -96,24 +107,26 @@ try {
 
   // Legacy 0.2.x fallback: still works when `modelController` is absent and `sessionController.modelCatalog` exists.
   apply({
+    ...gate,
     tools: { register: tool => tools.set(tool.name, tool) },
     sessions: ctx.sessions,
     sessionQuery: ctx.sessionQuery,
     get: () => undefined,
-    agents: { get: () => undefined },
+    agents: { get: () => undefined, list: () => [] },
     sessionController: {
       modelCatalog: async () => ({
         default: { provider: 'legacy', model: 'legacy-m' },
         groups: [{ id: 'legacy', models: [{ id: 'legacy-m' }] }],
       }),
     },
-  })
+  }, gate.config)
   const legacyModels = await tools.get('session_models').execute({}, exec)
   assert.equal(legacyModels.default.provider, 'legacy')
 
   // DSH 0.3+ projections: `getProjections` (live) and `getProjectionsFromCache` (cold),
   // plus default exclusion of `origin: 'side'` sidechat conversations.
   apply({
+    ...gate,
     tools: { register: tool => tools.set(tool.name, tool) },
     sessions: { list: () => [target] },
     sessionQuery: {
@@ -129,9 +142,9 @@ try {
         getProjectionsFromCache: header => header.id === 'cold-plain' ? { values: { title: '冷会话标题' } } : undefined,
       }
       : undefined,
-    agents: { get: () => undefined },
+    agents: { get: () => undefined, list: () => [] },
     sessionController: {},
-  })
+  }, gate.config)
   const listed = await tools.get('session_list').execute({}, exec)
   assert.deepEqual(
     listed.sessions.map(({ sessionId, title, delegated }) => ({ sessionId, title, delegated })),
@@ -144,13 +157,14 @@ try {
   const requests = []
   const agent = { session: target }
   apply({
+    ...gate,
     tools: { register: tool => tools.set(tool.name, tool) },
     sessions: ctx.sessions,
     sessionQuery: ctx.sessionQuery,
     get: () => undefined,
-    agents: { get: id => id === target.id ? agent : undefined },
+    agents: { get: id => id === target.id ? agent : undefined, list: () => [] },
     sessionController: { prompt: async request => { requests.push(request) } },
-  })
+  }, gate.config)
   const send = tools.get('session_send')
   const sendArgs = { target: target.id, message: '宿主回执检查' }
   const unchecked = await send.execute(sendArgs, { ...exec, callId: 'checkpoint-fixture' })

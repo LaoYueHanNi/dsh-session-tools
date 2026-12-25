@@ -10,26 +10,62 @@
  */
 
 import { stat } from 'node:fs/promises'
-import type { Context } from '@deepseek-ai/cordis'
+import type { Context, Volatile } from '@deepseek-ai/cordis'
+import z from '@deepseek-ai/schemastery'
 // Type-only: pulls the ctx.tools declaration merge into this program.
 import type {} from '@deepseek-ai/dsh-tools'
+import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 // Type-only: pulls the ctx.sessionController declaration merge into this program.
 import type {} from '@deepseek-ai/dsh-api-session-controller'
 // Type-only: pulls the ctx.sessionQuery declaration merge into this program.
 import type {} from '@deepseek-ai/dsh-session-query'
 // Type-only: pulls the ctx.agents and ctx.sessions declaration merges into this program.
 import type {} from '@deepseek-ai/dsh-agent'
-import type { ModelSelection } from '@deepseek-ai/dsh-agent'
+import type { Agent, ModelSelection } from '@deepseek-ai/dsh-agent'
 // Type-only: pulls the ctx.workspaceRegistry declaration merge into this program.
 import type {} from '@deepseek-ai/dsh-workspace'
 // Type-only: pulls the ctx.sessionProjections declaration merge into this program.
 import type {} from '@deepseek-ai/dsh-session-projection'
 // Type-only: pulls the ctx.sessionTitle declaration merge into this program.
 import type {} from '@deepseek-ai/dsh-session-title'
+import { DEFAULT_HIDE_IN_PRESETS } from './types.ts'
 
 export const name = 'session-tools'
 
 export const inject = ['tools', 'sessionController', 'sessionQuery', 'sessions', 'agents']
+
+declare module '@deepseek-ai/cordis' {
+  interface Events {
+    /**
+     * One session committed a different agent preset to its durable log.
+     * Mirrors `@deepseek-ai/dsh-agent-preset-registry/types`, a package this
+     * plugin deliberately does not depend on.
+     * @mode emit
+     */
+    'agent-preset/selected'(sessionId: string, agentPreset: string): void
+    /**
+     * Volatile config values were committed into the running fiber without a
+     * remount. Mirrors `@deepseek-ai/cordis-plugin-loader`.
+     * @mode emit
+     */
+    'loader/volatile-update'(paths: readonly (readonly string[])[]): void
+  }
+}
+
+/** Live configuration of the Host half; the browser half reads the same field through its synced Config. */
+export interface Config {
+  /**
+   * Agent preset ids whose Agents never receive this plugin's tools. Editable
+   * live: every live Agent is re-evaluated when the list changes.
+   */
+  hideInPresets: Volatile<string[]>
+}
+
+/** Runtime schema for {@link Config}; the volatile field is what the Plugins page edits in place. */
+export const Config = z.object({
+  hideInPresets: z.array(z.string().pattern(/\S/u)).default([...DEFAULT_HIDE_IN_PRESETS]).volatile()
+    .description('Agent preset ids whose Agents never receive the session tools and whose composer hides the /session-msg command. An empty list offers them everywhere.'),
+})
 
 /** Rows returned when the caller does not ask for a size. */
 const DEFAULT_LIMIT = 20
@@ -262,6 +298,8 @@ type RosterPreset = PresetLike & { readonly aliasNames?: readonly string[] }
 interface AgentPresetsLike {
   readonly defaultId: string
   list(): Promise<readonly PresetLike[]>
+  /** Preset one live Agent is composed under; absent on a registry without that runtime face. */
+  composedPreset?(ctx: Context): string | undefined
 }
 
 /** One directory this Host already knows by name: a Workspace or a Session directory. */
@@ -326,9 +364,17 @@ type Resolution =
 /**
  * Register all six tools for the lifetime of the plugin fiber.
  * @param ctx - Host context.
+ * @param config - validated plugin config.
  */
-export function apply(ctx: Context): void {
-  ctx.tools.register({
+export function apply(ctx: Context, config: Config): void {
+  /** Names this plugin registered, which the per-preset gate denies as one set. */
+  const toolNames: string[] = []
+  const register = (tool: ToolDefinition): void => {
+    toolNames.push(tool.name)
+    ctx.tools.register(tool)
+  }
+
+  register({
     name: 'session_list',
     description: LIST_DESCRIPTION,
     parameters: {
@@ -393,7 +439,7 @@ export function apply(ctx: Context): void {
     },
   })
 
-  ctx.tools.register({
+  register({
     name: 'session_models',
     description: MODELS_DESCRIPTION,
     parameters: {
@@ -484,7 +530,7 @@ export function apply(ctx: Context): void {
     },
   })
 
-  ctx.tools.register({
+  register({
     name: 'session_presets',
     description: PRESETS_DESCRIPTION,
     parameters: {
@@ -535,7 +581,7 @@ export function apply(ctx: Context): void {
     },
   })
 
-  ctx.tools.register({
+  register({
     name: 'session_send',
     description: SEND_DESCRIPTION,
     parameters: {
@@ -657,7 +703,7 @@ export function apply(ctx: Context): void {
     },
   })
 
-  ctx.tools.register({
+  register({
     name: 'session_create',
     description: CREATE_DESCRIPTION,
     parameters: {
@@ -866,7 +912,7 @@ export function apply(ctx: Context): void {
     },
   })
 
-  ctx.tools.register({
+  register({
     name: 'session_read',
     description: READ_DESCRIPTION,
     parameters: {
@@ -993,6 +1039,81 @@ export function apply(ctx: Context): void {
       }
     },
   })
+
+  installPresetGate(ctx, config, toolNames)
+}
+
+/**
+ * Keep this plugin's tools out of the Agents composed under a configured preset.
+ *
+ * The tools stay registered on the Host, where every other composition sees
+ * them; one Agent scope denies them as inherited tools while its composition
+ * names a preset from `hideInPresets`. A restriction lives on the Agent's own
+ * scope, so it outlives a preset switch until this plugin lifts it again —
+ * which is why every preset selection and every volatile config change
+ * re-evaluates each live Agent. A deployment without an Agent preset registry
+ * composes no preset, so nothing is ever hidden there.
+ * @param ctx - Host context.
+ * @param config - validated plugin config.
+ * @param toolNames - names this plugin registered.
+ */
+function installPresetGate(ctx: Context, config: Config, toolNames: readonly string[]): void {
+  /** Lifting disposers of the restrictions currently held, by Agent. */
+  const restrictions = new Map<Agent, () => void>()
+
+  const presetOf = (agent: Agent): string | undefined => {
+    const presets = ctx.get('agentPresets') as AgentPresetsLike | undefined
+    return typeof presets?.composedPreset === 'function' ? presets.composedPreset(agent.ctx) : undefined
+  }
+
+  const sync = (agent: Agent): void => {
+    const preset = presetOf(agent)
+    const hide = preset !== undefined && config.hideInPresets.get().includes(preset)
+    const lift = restrictions.get(agent)
+    if (hide === (lift !== undefined)) return
+    if (lift !== undefined) {
+      restrictions.delete(agent)
+      lift()
+      return
+    }
+    restrictions.set(agent, agent.ctx.tools.restrict({ deny: [...toolNames] }))
+  }
+
+  /** A gate failure must never break Agent creation or a preset selection. */
+  const syncSafely = (agent: Agent): void => {
+    try {
+      sync(agent)
+    } catch (error: unknown) {
+      ctx.logger.warn(
+        `session-tools: cannot apply the preset gate to agent "${agent.id}": `
+        + `${error instanceof Error ? error.message : String(error)}`,
+      )
+    }
+  }
+
+  const syncAll = (): void => {
+    for (const agent of ctx.agents.list()) syncSafely(agent)
+  }
+
+  ctx.on('agent/created', ({ agent }) => {
+    syncSafely(agent)
+    return undefined
+  })
+  // The Agent's own scope disposes its restriction; forgetting the disposer
+  // here keeps a later Agent from being mistaken for a gated one.
+  ctx.on('agent/disposed', ({ agent }) => { restrictions.delete(agent) })
+  ctx.on('agent-preset/selected', (sessionId) => {
+    const agent = ctx.agents.get(sessionId as never)
+    if (agent !== undefined) syncSafely(agent)
+  })
+  ctx.on('loader/volatile-update', syncAll)
+  // A restriction belongs to the Agent's scope, not to this fiber, so plugin
+  // unload has to lift every one this plugin still holds.
+  ctx.effect(() => () => {
+    for (const lift of restrictions.values()) lift()
+    restrictions.clear()
+  }, 'session-tools: preset gate')
+  syncAll()
 }
 
 /**

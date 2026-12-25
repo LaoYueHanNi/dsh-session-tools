@@ -80,11 +80,25 @@ dsh plugin --profile <name> add @laoyuehanni/dsh-session-tools
 - Node `>= 22.19`
 - Web profile（Client 半面向 `platform: web`）
 
-**零运行时依赖**：所有 `@deepseek-ai/*` 引用都是 `import type`，浏览器 bundle 的 React 与 Cordis 由 web shell 的冻结模块表提供。
+唯一的运行时依赖是 peer `@deepseek-ai/schemastery`（`>=3.20.0 <4`），它提供本插件的 `Config` schema。其余 `@deepseek-ai/*` 引用仍然都是 `import type`，浏览器 bundle 的 React 与 Cordis 由 web shell 的冻结模块表提供。
 
 ## 配置
 
-无。六个工具和浏览器功能随插件加载。
+只有一个字段，可在插件页面即时修改：
+
+| 字段 | 类型 | 默认值 | 含义 |
+| --- | --- | --- | --- |
+| `hideInPresets` | `string[]` | `['chat']` | 这些 Agent 预设下的 Agent 拿不到六个工具，输入框也隐藏 `/session-msg` 一行。空数组表示处处提供。 |
+
+```yaml
+- insert:
+    - id: session-tools
+      name: '@laoyuehanni/dsh-session-tools'
+      config:
+        hideInPresets: ['chat']   # 追加自己的预设 id，或用 [] 表示处处提供
+```
+
+工具仍然注册在 Host 上；被隐藏的预设下的 Agent 在自己的 scope 里被拒绝使用它们，会话换预设或列表变化时门禁会重新评估。没有 Agent 预设名册的部署不组合任何预设，因此不会隐藏任何东西。
 
 ## 实现要点
 
@@ -93,12 +107,14 @@ dsh plugin --profile <name> add @laoyuehanni/dsh-session-tools
 - **新建会话**：先把 `cwd` 解析成真实存在的目录（使用文件系统 `stat`）。参数不是目录时，按名字与 `workspaceRegistry.list()` 的标题/路径、以及可见会话的 `cwd` 匹配——分隔符、大小写与前后空格/下划线/连字符都归一化，所以口语名会落到侧边栏显示的那个目录。随后把目录注册成 Workspace（`workspaceRegistry.create`），再用 `workspaceId` 建会话——只传 `cwd` 建出来的会话不属于任何 Workspace，不会出现在侧边栏。省略 `cwd` 时继承调用方会话的目录；标题在 Agent 已加载时通过 `sessionTitle.rename` 设置，失败不视为错误。首消息是必填的，并走与 `session_send` 相同的交接路径，但准入结果未知时新会话可能暂时没有侧边栏行。可选的 `provider` / `model` / `reasoningEffort` 路由先对照 `sessionController.modelCatalog()` 校验（会话尚未创建，miss 零成本并附上完整目录），再在首条消息投递前经 `agent.model.select()` 写入——只给该会话追加一条 `model/selection` 事件，绝不触碰全局默认模型。可选的 `agentPreset` 同样在创建前对照 `agentPresets` 名册解析：精确 id 优先，其次对可用预设的显示名做归一化匹配（先精确、后包含），歧义列候选、miss 附全名册；无名册的部署指名预设会被拒绝而非静默丢弃。
 - **读取会话**：`sessionQuery.readSurface(id)` 返回目标会话当前模型面，插件从中只投影 `user/message` 与 `assistant/message` 的 `text` 块——推理、图片、文件、工具调用与工具结果都不进结果。单条正文上限 4000 字，超出截断加省略号。
 - **会话 chip** 是一个 `appearance: 'session'` 的 `ReferenceInsert`。它的序列化由插件自己注册的 trigger source（`codec.serialize`）负责，产出方括号标记。编辑器拒绝 chip 时，回退为把同样的标记以纯文本追加到已有草稿之后。
+- **预设门禁** —— 组合在 `hideInPresets` 中某个预设下的 Agent，会为六个工具名拿到一条 `agent.ctx.tools.restrict({ deny: [...] })`，离开该预设时解除；插件在 `agent/created`、`agent-preset/selected` 与 volatile 配置变化时重新评估每个存活 Agent。浏览器半通过同步过来的 Config 读同一个字段，对这些会话隐藏 `/session-msg` 一行：日志已记录预设的会话从会话列表快照同步判定，日志没有记录的会话向 `agentPresets.composed` 读一次（行对象变化时失效重查）。
 
 ## 已知限制
 
 - **输入框里的 chip，在发出的消息里是纯文本。** chip 只存在于编辑器；提交时按 `codec.serialize()` 变成文本写进消息，DSH 原生 `@` 引用同理。要在气泡里渲染 chip 只能替换 `conversation.chat.node` 的用户节点渲染器，会连带覆盖图片与状态渲染，故不做。
 - **选择面板的 `detail` 槽是左对齐的**（共享 `popupSelect` 外壳），所以目录与活跃时间只能合并成右侧一段，无法做成两端对齐的两列。
 - **不保留会话关系。** 插件不记"谁给谁发过、为什么"。入站来源只以 `[来自会话「…」(id)]` 信封留在那个会话自己的历史里；上下文压缩之后，模型可能已经不知道自己创建过某个会话。需要时用 `session_list` 重新认一遍。
+- **日志没有记录预设的会话会多显示一次。** `/session-msg` 的可用性是同步判定的，而空白会话的组合要从 Host 异步读取，所以读取落定之前打开的第一个 `/` 菜单里这一行仍然在；首轮前切换预设时缓存会随会话行更新自动失效，此后的每个菜单——以及日志已记录预设的会话——都按最新快照判定。
 
 ## 开发
 

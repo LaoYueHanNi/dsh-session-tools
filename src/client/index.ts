@@ -26,6 +26,7 @@
 import React from 'react'
 import type { Context as ClientContext } from '@deepseek-ai/cordis'
 import type { SessionId } from '@deepseek-ai/dsh-session'
+import { DEFAULT_HIDE_IN_PRESETS } from '../types.ts'
 import { IncomingHandoff, isHandoffRequest, mountIncomingHandoffStyle, registerHandoffCards, SessionName } from './handoff-cards.tsx'
 
 /**
@@ -59,10 +60,31 @@ interface SessionSummaryLike {
   readonly origin?: unknown
   readonly updatedAt?: unknown
   readonly createdAt?: unknown
+  readonly projectionValues?: { readonly agentPreset?: unknown } | null
+}
+
+/** One browser-synced Config field: the frozen Host value, or undefined when the Host sends none. */
+interface SyncedField<T> {
+  get(): T | undefined
+}
+
+/**
+ * Config object one client activation receives. Its fields are synced
+ * references the Host's volatile Config publishes; a Client face must not
+ * export a schema of its own, or the entry refuses to hand these over.
+ */
+interface SyncedConfig {
+  readonly hideInPresets: SyncedField<readonly string[]>
+}
+
+/** Agent preset Remote read for a Session whose log records no preset. */
+interface AgentPresetsRemote {
+  composed(sessionId: string): Promise<{ readonly ok: boolean, readonly value: string | null } | undefined>
 }
 
 interface SessionIndex {
   getSnapshot(): { readonly ids?: readonly string[], readonly byId?: Record<string, SessionSummaryLike>, readonly phase?: string } | null | undefined
+  subscribe?(listener: () => void): () => void
 }
 
 interface SessionScope {
@@ -94,6 +116,7 @@ type Scope = ClientContext & {
   sessions: SessionsService
   conversation: ConversationService
   workspaces: { readonly list: { getSnapshot(): { readonly archivedSessionIds?: readonly string[], readonly phase?: string } } }
+  remote?: { readonly agentPresets?: AgentPresetsRemote }
   inputTriggers?: InputTriggersService
   commandUi?: CommandsService
   locale?: LocaleService
@@ -497,10 +520,88 @@ export const name = 'session-tools-client'
 export const inject = ['slots', 'commandUi', 'sessions', 'conversation', 'remote', 'inputTriggers']
 
 /**
+ * Build the per-Session availability answer for the `/session-msg` row, the
+ * browser half of the Host's `hideInPresets` gate.
+ *
+ * A Session whose log records a preset answers from the list snapshot alone.
+ * One that records none — a blank Session before its first turn, or a log an
+ * importer wrote — has its composition read once from the Host; that read is
+ * asynchronous, so the first menu after opening such a Session still offers
+ * the row and every later menu uses the answer. An unknown preset never hides
+ * the row: hiding is the configured exception, not the default.
+ * @param ctx - client root context.
+ * @param config - synced Config object of this activation, when the Host sends one.
+ * @returns the predicate `available` calls with one Session id.
+ */
+function createPresetGate(ctx: Scope, config: SyncedConfig | undefined): (sessionId: string) => boolean {
+  const hidden = (): readonly string[] => {
+    const synced = config?.hideInPresets?.get()
+    return Array.isArray(synced) ? synced : DEFAULT_HIDE_IN_PRESETS
+  }
+  /** Compositions read from the Host, by Session; undefined means "no preset composes it". */
+  const composed = new Map<string, string | undefined>()
+  /** Row snapshot reference observed when a Session's composed preset was cached, for invalidation. */
+  const observedRows = new Map<string, SessionSummaryLike | undefined>()
+  const reading = new Set<string>()
+
+  // Invalidate cached Host reads when a blank Session's summary row changes
+  // (e.g. after switching presets before its first turn commits one to the log).
+  if (typeof ctx.sessions?.list?.subscribe === 'function') {
+    ctx.effect?.(() => ctx.sessions.list.subscribe?.(() => {
+      const byId = ctx.sessions.list.getSnapshot()?.byId
+      for (const [sessionId, previousRow] of observedRows) {
+        if (byId?.[sessionId] !== previousRow) {
+          composed.delete(sessionId)
+          observedRows.delete(sessionId)
+        }
+      }
+    }), 'session-tools-client: preset gate cache invalidation')
+  }
+
+  const readComposed = (sessionId: string): string | undefined => {
+    if (composed.has(sessionId)) return composed.get(sessionId)
+    const presets = ctx.remote?.agentPresets
+    if (typeof presets?.composed !== 'function') {
+      composed.set(sessionId, undefined)
+      observedRows.set(sessionId, ctx.sessions.list.getSnapshot()?.byId?.[sessionId])
+      return undefined
+    }
+    if (!reading.has(sessionId)) {
+      reading.add(sessionId)
+      const rowAtRequest = ctx.sessions.list.getSnapshot()?.byId?.[sessionId]
+      void (async () => {
+        try {
+          const result = await presets.composed(sessionId)
+          composed.set(sessionId, result?.ok === true && typeof result.value === 'string' ? result.value : undefined)
+          observedRows.set(sessionId, rowAtRequest)
+        } catch {
+          // The next Session summary that records a preset answers synchronously.
+          composed.set(sessionId, undefined)
+          observedRows.set(sessionId, rowAtRequest)
+        } finally {
+          reading.delete(sessionId)
+        }
+      })()
+    }
+    return undefined
+  }
+
+  return (sessionId: string): boolean => {
+    const list = hidden()
+    if (list.length === 0) return true
+    const recorded = ctx.sessions.list.getSnapshot()?.byId?.[sessionId]?.projectionValues?.agentPreset
+    const preset = typeof recorded === 'string' ? recorded : readComposed(sessionId)
+    return preset === undefined || !list.includes(preset)
+  }
+}
+
+/**
  * Register the browser contributions.
  * @param ctx - client root context.
+ * @param config - synced Config object of this activation, when the Host sends one.
  */
-export function apply(ctx: Scope): void {
+export function apply(ctx: Scope, config?: SyncedConfig): void {
+  const available = createPresetGate(ctx, config)
   registerHandoffCards(ctx, NS)
   // Register this bundle's copy under its own namespace and rebind the module
   // translator, so every visible string follows the interface language. The
@@ -562,7 +663,7 @@ export function apply(ctx: Scope): void {
       label: () => t('command.label'),
       description: () => t('command.description'),
       icon: SessionToolIcon,
-      available: () => true,
+      available: (session: { readonly sessionId: string }) => available(session.sessionId),
       ui: {
         kind: 'popupSelect',
         searchLabels: () => ({

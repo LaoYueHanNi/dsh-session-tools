@@ -80,11 +80,25 @@ The marker is deliberately **not** `@[label](dsh-session:…)`: that URI is what
 - Node `>= 22.19`
 - A Web profile (the Client half targets `platform: web`)
 
-The package has **no runtime dependencies**: every `@deepseek-ai/*` import is type-only, and the browser bundle resolves React and Cordis from the web shell's frozen module table.
+The only runtime dependency is the peer `@deepseek-ai/schemastery` (`>=3.20.0 <4`), which supplies this plugin's `Config` schema. Every other `@deepseek-ai/*` import stays type-only, and the browser bundle resolves React and Cordis from the web shell's frozen module table.
 
 ## Configuration
 
-None. All six tools and browser features load with the plugin.
+One field, editable live on the plugin's page:
+
+| Field | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `hideInPresets` | `string[]` | `['chat']` | Agent preset ids whose Agents never receive the six tools, and whose composer hides the `/session-msg` row. An empty list offers them everywhere. |
+
+```yaml
+- insert:
+    - id: session-tools
+      name: '@laoyuehanni/dsh-session-tools'
+      config:
+        hideInPresets: ['chat']   # add your own preset ids, or [] to offer them everywhere
+```
+
+The tools stay registered on the Host; a hidden preset's Agents are denied them at their own scope, and the gate is re-evaluated whenever a Session changes preset or the list changes. A deployment without an Agent preset registry composes no preset, so nothing is hidden there.
 
 ## Implementation notes
 
@@ -93,12 +107,14 @@ None. All six tools and browser features load with the plugin.
 - **Creating a Session** resolves `cwd` to an existing directory first (using filesystem `stat`). When the argument is not a directory, it is matched by name against `workspaceRegistry.list()` titles/paths and the listed Sessions' `cwd` values — separators, case, and padding punctuation are normalized, so a spoken name lands on the directory the sidebar shows. The directory is then registered as a Workspace (`workspaceRegistry.create`) and the Session is created from that `workspaceId`. A Session created with a bare `cwd` belongs to no Workspace and stays out of every grouped list. An omitted `cwd` inherits the calling Session's directory; a title is applied through `sessionTitle.rename` on a best-effort basis. The first message is mandatory and travels the same handoff path as `session_send`, but an unknown admission may leave the new Session without a sidebar row. An optional `provider`/`model`/`reasoningEffort` route is validated against `sessionController.modelCatalog()` before the Session exists (a miss costs nothing and lists the catalog), then recorded through `agent.model.select()` before the first message is delivered — it appends only that Session's `model/selection` event and never touches the Host-wide default model. An optional `agentPreset` resolves against the `agentPresets` roster the same way: the exact id wins, then a normalized name match (exact, then substring) against usable presets' display names, with candidates on ambiguity and the whole roster on a miss; a deployment without a roster refuses a named preset rather than dropping it silently.
 - **Reading a Session** uses `sessionQuery.readSurface(id)` and projects only `text` blocks of `user/message` and `assistant/message` rows. Reasoning, images, files, tool calls, and tool results never enter the result; each message body is capped at 4000 characters.
 - **The chip** is a `ReferenceInsert` with `appearance: 'session'`. Its serialization is owned by a trigger source this plugin registers (`codec.serialize`), which emits the bracket marker. When the editor refuses chips, the same marker is appended as plain text after the existing draft.
+- **Preset gate** — an Agent whose composition names a preset from `hideInPresets` gets `agent.ctx.tools.restrict({ deny: [...] })` for the six tool names, lifted again when it leaves that preset; the plugin re-evaluates every live Agent on `agent/created`, on `agent-preset/selected`, and on a volatile config change. The browser half reads the same field through its synced Config and hides the `/session-msg` row for those Sessions: a recorded preset answers synchronously from the Session list snapshot, and a Session whose log records none is read once from `agentPresets.composed` (invalidated when the Session row updates).
 
 ## Known limitations
 
 - **A chip in the composer is text in the sent message.** Chips exist only in the editor; on submit they serialize to text. The native `@` reference behaves the same way. Rendering a chip inside the message bubble would require replacing the `conversation.chat.node` user renderer, which would also override image and status rendering — not worth it.
 - **The picker's `detail` slot is left-aligned** in the shared `popupSelect` shell, so the directory and the activity time share one right-hand string instead of two aligned columns.
 - **No relationship memory.** The plugin keeps no ledger of which Session messaged which, or why. Inbound provenance survives only as the `[来自会话「…」(id)]` envelope in that conversation's own history; after context compaction the model may no longer know that it created a given Session. Call `session_list` to re-derive it when needed.
+- **A Session whose log records no preset shows the row once.** `/session-msg` availability is synchronous, while a blank Session's composition is read from the Host asynchronously, so the first `/` menu opened before that read settles still lists the row. Switching presets before the first turn invalidates the cached read when the Session row updates, and every later menu answers from the latest snapshot.
 
 ## Development
 

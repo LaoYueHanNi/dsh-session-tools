@@ -125,7 +125,11 @@ const ctx = {
   },
   agents: {
     get: id => liveAgents.get(id),
+    list: () => [],
   },
+  on: () => () => {},
+  effect: execute => { execute() },
+  logger: { warn: () => {} },
   get(service) {
     if (service === 'sessionProjections') {
       return {
@@ -212,7 +216,7 @@ const ctx = {
   },
 }
 
-apply(ctx)
+apply(ctx, { hideInPresets: { get: () => [] } })
 
 const list = tools.get('session_list')
 const models = tools.get('session_models')
