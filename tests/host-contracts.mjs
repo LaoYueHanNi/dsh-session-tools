@@ -123,8 +123,11 @@ try {
   const legacyModels = await tools.get('session_models').execute({}, exec)
   assert.equal(legacyModels.default.provider, 'legacy')
 
-  // DSH 0.3+ projections: `getProjections` (live) and `getProjectionsFromCache` (cold),
-  // plus default exclusion of `origin: 'side'` sidechat conversations.
+  // DSH 0.3+ projections: `getProjections` (live), `getProjectionsFromCache` (cold +
+  // `{ acceptLowerFormatVersion: true }` fallback), `getListMetadata` / `sessionListMetadata`
+  // activity ordering, `agentPreset` / `running`, and default exclusion of `origin: 'side'`.
+  const lowerVersionCalls = []
+  const runningLiveAgent = { session: target, status: 'running', ctx: {} }
   apply({
     ...gate,
     tools: { register: tool => tools.set(tool.name, tool) },
@@ -133,26 +136,58 @@ try {
       listSessions: async () => [
         { header: { id: target.id, createdAt: 10, cwd: process.cwd() } },
         { header: { id: 'cold-plain', createdAt: 15, cwd: process.cwd() } },
+        { header: { id: 'cold-legacy-format', createdAt: 12, cwd: process.cwd() } },
         { header: { id: 'cold-side', createdAt: 20, cwd: process.cwd(), origin: 'side' } },
       ],
+      getListMetadata: session => session === target ? { lastPromptAt: 500 } : undefined,
     },
     get: name => name === 'sessionProjections'
       ? {
-        getProjections: session => session === target ? { values: { title: '在线标题' } } : undefined,
-        getProjectionsFromCache: header => header.id === 'cold-plain' ? { values: { title: '冷会话标题' } } : undefined,
+        getProjections: session => session === target ? { values: { title: '在线标题', agentPreset: 'ptc' } } : undefined,
+        getProjectionsFromCache: (header, _keys, options) => {
+          if (header.id === 'cold-plain' && options?.acceptLowerFormatVersion !== true) {
+            return { values: { title: '冷会话标题', sessionListMetadata: { lastPromptAt: 900 }, agentPreset: 'standard' } }
+          }
+          if (header.id === 'cold-legacy-format') {
+            lowerVersionCalls.push(options?.acceptLowerFormatVersion === true)
+            if (options?.acceptLowerFormatVersion === true) return { values: { title: '旧格式冷标题' } }
+          }
+          return undefined
+        },
       }
+      : undefined,
+    agents: { get: id => id === target.id ? runningLiveAgent : undefined, list: () => [runningLiveAgent] },
+    sessionController: {},
+  }, gate.config)
+  const listed = await tools.get('session_list').execute({}, exec)
+  assert.deepEqual(lowerVersionCalls, [false, true], 'cold misses fall back to acceptLowerFormatVersion: true')
+  assert.deepEqual(
+    listed.sessions.map(({ sessionId, title, updatedAt, running, agentPreset, delegated }) => ({
+      sessionId, title, updatedAt, running, agentPreset, delegated,
+    })),
+    [
+      { sessionId: 'cold-plain', title: '冷会话标题', updatedAt: 900, running: undefined, agentPreset: 'standard', delegated: undefined },
+      { sessionId: target.id, title: '在线标题', updatedAt: 500, running: true, agentPreset: 'ptc', delegated: undefined },
+      { sessionId: 'cold-legacy-format', title: '旧格式冷标题', updatedAt: undefined, running: undefined, agentPreset: undefined, delegated: undefined },
+    ],
+  )
+
+  // A projection snapshot carrying `{ error }` degrades safely to the session id.
+  apply({
+    ...gate,
+    tools: { register: tool => tools.set(tool.name, tool) },
+    sessions: { list: () => [target] },
+    sessionQuery: {
+      listSessions: async () => [{ header: { id: target.id, createdAt: 10 } }],
+    },
+    get: name => name === 'sessionProjections'
+      ? { getProjections: () => ({ error: new Error('stopped unit'), values: { title: 'should-not-leak' } }) }
       : undefined,
     agents: { get: () => undefined, list: () => [] },
     sessionController: {},
   }, gate.config)
-  const listed = await tools.get('session_list').execute({}, exec)
-  assert.deepEqual(
-    listed.sessions.map(({ sessionId, title, delegated }) => ({ sessionId, title, delegated })),
-    [
-      { sessionId: target.id, title: '在线标题', delegated: undefined },
-      { sessionId: 'cold-plain', title: '冷会话标题', delegated: undefined },
-    ],
-  )
+  const degraded = await tools.get('session_list').execute({}, exec)
+  assert.equal(degraded.sessions[0].title, target.id)
 
   const requests = []
   const agent = { session: target }

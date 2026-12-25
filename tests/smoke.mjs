@@ -61,9 +61,12 @@ let rejectPrompt = false
 let rejectWorkspace = false
 const delivered = []
 const created = []
+const forked = []
+let enableFork = true
 const workspaces = []
 const renamed = []
 const selections = []
+const archivedIds = []
 const liveAgents = new Map()
 const tools = new Map()
 
@@ -138,6 +141,7 @@ const ctx = {
     }
     if (service === 'workspaceRegistry') {
       return {
+        archivedSessionIds: archivedIds,
         create: async cwd => {
           if (rejectWorkspace) throw new Error('write failed')
           workspaces.push(cwd)
@@ -185,6 +189,13 @@ const ctx = {
       created.push(options)
       return { sessionId: `session-new-${created.length}` }
     },
+    get fork() {
+      if (!enableFork) return undefined
+      return async request => {
+        forked.push(request)
+        return { sessionId: `session-fork-${forked.length}` }
+      }
+    },
     modelCatalog: async () => ({
       default: { provider: 'remote-magpie/deepseek', model: 'deepseek-v5', reasoningEffort: 'medium' },
       routableProviders: ['remote-magpie/deepseek', 'remote-magpie/zhipu', 'alibaba/qwen'],
@@ -230,6 +241,9 @@ assert.ok(presets, 'session_presets registered')
 assert.ok(send, 'session_send registered')
 assert.ok(create, 'session_create registered')
 assert.ok(read, 'session_read registered')
+for (const tool of [list, models, presets, send, create, read]) {
+  assert.equal(tool.host, 'independent', `${tool.name} declares host: independent`)
+}
 
 const exec = (callId = 'call-1') => ({ callId, signal: new AbortController().signal, agent: { session: { id: 'session-self' } } })
 
@@ -669,5 +683,70 @@ const recovered = await send.execute({ target: uncertainCreate.sessionId, messag
 assert.equal(recovered.status, 'accepted')
 assert.equal(prompts.at(-1).requestId, uncertainCreate.requestId)
 assert.equal(prompts.at(-1).sessionId, uncertainCreate.sessionId)
+
+// Built-in presets include chat (聊天模式 / Chat mode).
+presetsService = { defaultId: 'standard', list: async () => [{ id: 'standard' }, { id: 'chat' }] }
+const withChatRoster = await presets.execute({}, exec('call-presets-chat'))
+const chatCopy = withChatRoster.presets.find(row => row.id === 'chat')
+assert.equal(chatCopy.name, '聊天模式')
+assert.match(chatCopy.description, /DeepSeek/)
+assert.equal((await create.execute({ message: '聊聊', agentPreset: '聊天模式' }, exec('call-chat-zh'))).preset, 'chat')
+assert.equal((await create.execute({ message: 'chat', agentPreset: 'Chat mode' }, exec('call-chat-en'))).preset, 'chat')
+
+// session_list: includeArchived, workspace filter, and running flag.
+liveAgents.set('session-a', { ...liveAgent('session-a'), status: 'running' })
+archivedIds.push('session-b')
+const activeOnly = await list.execute({ includeArchived: false }, exec('call-list-active'))
+assert.equal(activeOnly.sessions.some(row => row.sessionId === 'session-b'), false)
+assert.equal(activeOnly.sessions.find(row => row.sessionId === 'session-a').running, true)
+archivedIds.length = 0
+const wsFiltered = await list.execute({ workspace: '不存在的工作区' }, exec('call-list-ws-miss'))
+assert.equal(wsFiltered.total, 0)
+records.push({ header: { id: 'session-alpha', createdAt: 9, cwd: `${testRoot}/projects/alpha` } })
+const wsHit = await list.execute({ workspace: '项目甲' }, exec('call-list-ws-hit'))
+assert.deepEqual(wsHit.sessions.map(row => row.sessionId), ['session-alpha'])
+assert.equal(wsHit.sessions[0].workspaceId, 'workspace-known-1')
+
+// session_create: forkFrom branches self or another Session with optional forkAtSeq.
+liveAgents.set('session-fork-1', liveAgent('session-fork-1'))
+const forkedSelf = await create.execute({
+  forkFrom: 'self',
+  title: '分叉探索',
+  message: '试另一套方案',
+}, {
+  callId: 'call-fork-self',
+  signal: new AbortController().signal,
+  agent: { session: { id: 'session-self', header: { id: 'session-self', createdAt: 0, cwd: `${testRoot}/work/inherit` } } },
+})
+assert.equal(forkedSelf.sessionId, 'session-fork-1')
+assert.equal(forkedSelf.forkedFrom, 'session-self')
+assert.equal(forkedSelf.cwd, `${testRoot}/work/inherit`)
+assert.equal(forkedSelf.delivered, true)
+assert.deepEqual(forked.at(-1), { sessionId: 'session-self' })
+assert.deepEqual(renamed.at(-1), { id: 'session-fork-1', title: '分叉探索' })
+
+liveAgents.set('session-fork-2', liveAgent('session-fork-2'))
+const forkedTarget = await create.execute({
+  forkFrom: '研究记录',
+  forkAtSeq: 3,
+  message: '从第三步继续',
+}, exec('call-fork-target'))
+assert.equal(forkedTarget.forkedFrom, 'session-a')
+assert.deepEqual(forked.at(-1), { sessionId: 'session-a', atSeq: 3 })
+
+// forkFrom validation and conflict guards fail before calling fork().
+const forksBeforeErrors = forked.length
+await assert.rejects(create.execute({ forkFrom: 'self', cwd: `${testRoot}/work/new`, message: 'x' }, exec()), /cannot combine forkFrom with cwd or agentPreset/)
+await assert.rejects(create.execute({ forkFrom: 'self', agentPreset: 'standard', message: 'x' }, exec()), /cannot combine forkFrom with cwd or agentPreset/)
+await assert.rejects(create.execute({ forkAtSeq: 1, message: 'x' }, exec()), /forkAtSeq requires forkFrom/)
+await assert.rejects(create.execute({ forkFrom: 'self', forkAtSeq: -1, message: 'x' }, exec()), /non-negative safe integer/)
+await assert.rejects(create.execute({ forkFrom: 'session-child', message: 'x' }, exec()), /delegated subagent Session/)
+archivedIds.push('session-b')
+await assert.rejects(create.execute({ forkFrom: 'session-b', message: 'x' }, exec()), /archived/)
+archivedIds.length = 0
+enableFork = false
+await assert.rejects(create.execute({ forkFrom: 'self', message: 'x' }, exec()), /sessionController\.fork is unavailable/)
+enableFork = true
+assert.equal(forked.length, forksBeforeErrors)
 
 console.log('smoke: all assertions passed')

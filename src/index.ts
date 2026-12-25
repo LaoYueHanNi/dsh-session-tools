@@ -124,6 +124,11 @@ const BUILT_IN_PRESET_COPY: Readonly<Record<string, BuiltInPresetCopy>> = {
     aliasNames: ['Standard mode'],
     description: '处理代码、文件和资料，适合大多数任务。Agent 会按需使用检索、编辑和终端等工具。',
   },
+  chat: {
+    name: '聊天模式',
+    aliasNames: ['Chat mode'],
+    description: '接近 DeepSeek 网页端的对话体验：按需联网搜索、阅读链接后作答。不读写文件，也不运行命令。',
+  },
   ptc: {
     name: 'PTC 模式',
     aliasNames: ['PTC mode'],
@@ -142,9 +147,9 @@ const BUILT_IN_PRESET_COPY: Readonly<Record<string, BuiltInPresetCopy>> = {
 }
 
 const LIST_DESCRIPTION = [
-  'Discover Sessions, excluding the calling Session. Archived and delegated Sessions are included and marked, but cannot be messaged; blank Sessions may be listed and addressed by ID.',
-  'Returns sessionId, title, working directory, creation time, and whether the target is archived or a delegated subagent.',
-  'Use it to resolve a conversation the user names in prose before calling session_send.',
+  'Discover Sessions, excluding the calling Session. Archived and delegated Sessions are included and marked (pass includeArchived: false to hide archived ones), but cannot be messaged; blank Sessions may be listed and addressed by ID.',
+  'Returns sessionId, title, working directory, creation time, latest activity time (updatedAt, sorted newest activity first when available), live running flag, Agent preset, Workspace id, and archived/delegated flags.',
+  'Use it to resolve a conversation the user names in prose before calling session_send, or to inspect whether a target is currently running before choosing queue vs steer.',
 ].join(' ')
 
 const MODELS_DESCRIPTION = [
@@ -179,6 +184,7 @@ const CREATE_DESCRIPTION = [
   'message is required: a Session that never received an event stays blank and never appears in the sidebar, so every creation carries the task that Session starts with. For an empty conversation, the user creates one with the sidebar button.',
   'Pass provider and model together when the user names a model for the new Session ("open one with glm5.3"): call session_models first to resolve what they said against the exact provider and model ids. An unavailable route fails before anything is created, with the full model catalog attached so you can retry with the exact id. reasoningEffort is optional and must be one the model supports; when omitted, the Session reuses the effort you last selected manually for the same model (the Host default selection), else the model provider\'s recommended default effort.',
   'agentPreset optionally names the Agent preset the new Session runs: pass the exact id, or the name the user called the preset by ("the coding preset"). A name is matched against the roster\'s display names, several matches list the candidates, and a miss fails with the full roster attached before anything is created; call session_presets to see the ids and names first. Omit to use the configured default preset.',
+  'Pass forkFrom ("self" for the calling Session, or another Session id or title) to branch an existing conversation with its history instead of starting blank; optionally pass forkAtSeq to cut at an exact event sequence (omitting it forks at the latest completed turn boundary). forkFrom inherits the source Workspace and preset, so do not combine it with cwd or agentPreset.',
   'The new Session joins the Workspace registered at its directory.',
   'If delivery status is unknown, do not create another Session: call session_send with the returned sessionId and requestId and the same message and reply.',
   'If status is setup_failed, the Session was created but no message was submitted. Tell the user which Session exists and what needs fixing before sending to it.',
@@ -211,16 +217,22 @@ interface SessionRow {
   readonly sessionId: string
   readonly title: string
   readonly createdAt: number
+  readonly updatedAt?: number
   readonly cwd?: string
+  readonly workspaceId?: string
+  readonly running?: boolean
+  readonly agentPreset?: string
   readonly archived?: boolean
   readonly delegated?: boolean
 }
 
-/** One durable Workspace, reduced to the directory and title this plugin reads. */
+/** One durable Workspace, reduced to the directory, title, and member ids this plugin reads. */
 interface WorkspaceLike {
   readonly id?: string
   readonly path: string
   readonly title?: string
+  readonly sessionIds?: readonly string[]
+  getSessionHeaders?(): readonly SessionHeaderLike[]
 }
 
 /** Directory-owning Workspace registry, as this plugin consumes it. */
@@ -228,6 +240,7 @@ interface WorkspaceRegistryLike {
   create(cwd: string): Promise<{ readonly id: string }>
   readonly archivedSessionIds?: readonly string[]
   list?(): readonly WorkspaceLike[]
+  get?(id: string): WorkspaceLike | undefined
   resolveByPath?(path: string): Promise<unknown>
 }
 
@@ -308,10 +321,14 @@ interface KnownDirectory {
   readonly title?: string
 }
 
-/** Projection reader used to answer display titles (supports 0.3 `getProjections`/`getProjectionsFromCache` and 0.2 `snapshot`). */
+/** Projection reader used to answer display metadata (supports 0.3 `getProjections`/`getProjectionsFromCache` and 0.2 `snapshot`). */
 interface ProjectionsLike {
-  getProjections?(session: unknown, keys: readonly string[]): { readonly values?: ProjectionValues } | undefined
-  getProjectionsFromCache?(header: unknown, keys: readonly string[]): { readonly values?: ProjectionValues } | undefined
+  getProjections?(session: unknown, keys: readonly string[]): { readonly values?: ProjectionValues; readonly error?: unknown } | undefined
+  getProjectionsFromCache?(
+    header: unknown,
+    keys: readonly string[],
+    options?: { readonly acceptLowerFormatVersion?: boolean },
+  ): { readonly values?: ProjectionValues; readonly error?: unknown } | undefined
   snapshot?(session: unknown, keys: readonly string[]): { readonly values?: ProjectionValues } | undefined
 }
 
@@ -320,10 +337,29 @@ interface ProjectionCacheLike {
   cachedSnapshot?(header: unknown, keys: readonly string[]): { readonly values?: ProjectionValues } | undefined
 }
 
-/** The projection keys a display title is answered from. */
+/** The projection keys a Session listing is answered from. */
 interface ProjectionValues {
   readonly title?: unknown
   readonly subagent?: unknown
+  readonly agentPreset?: unknown
+  readonly sessionListMetadata?: { readonly lastPromptAt?: unknown } | null
+}
+
+/** Projected facts for one listed Session, read without folding its log. */
+interface ProjectedSessionInfo {
+  readonly title?: string
+  readonly lastPromptAt?: number
+  readonly agentPreset?: string
+}
+
+/** Optional 0.3+ list-metadata reader on `ctx.sessionQuery`. */
+interface SessionListMetadataHost {
+  getListMetadata?(session: unknown): { readonly lastPromptAt?: unknown } | undefined
+}
+
+/** Optional 0.3+ fork capability on `ctx.sessionController`. */
+interface SessionForkHost {
+  fork?(request: { readonly sessionId: string; readonly atSeq?: number }): Promise<{ readonly sessionId: string }>
 }
 
 /** A tool execution fact surface: cancellation, call identity, and calling Agent. */
@@ -376,6 +412,7 @@ export function apply(ctx: Context, config: Config): void {
 
   register({
     name: 'session_list',
+    host: 'independent',
     description: LIST_DESCRIPTION,
     parameters: {
       type: 'object',
@@ -383,6 +420,14 @@ export function apply(ctx: Context, config: Config): void {
         query: {
           type: 'string',
           description: 'Case-insensitive text matched against Session titles, ids, and working directories. Omit to list the most recent Sessions.',
+        },
+        workspace: {
+          type: 'string',
+          description: 'Filter to Sessions belonging to one Workspace, matched by Workspace id, title, path, or directory tail.',
+        },
+        includeArchived: {
+          type: 'boolean',
+          description: 'Include archived Sessions in the listing (marked archived: true). Defaults to true; pass false to list only active Sessions.',
         },
         limit: {
           type: 'integer',
@@ -405,7 +450,11 @@ export function apply(ctx: Context, config: Config): void {
                 sessionId: { type: 'string' },
                 title: { type: 'string' },
                 cwd: { type: 'string' },
+                workspaceId: { type: 'string' },
                 createdAt: { type: 'integer' },
+                updatedAt: { type: 'integer' },
+                running: { type: 'boolean' },
+                agentPreset: { type: 'string' },
                 archived: { type: 'boolean' },
                 delegated: { type: 'boolean' },
               },
@@ -424,13 +473,15 @@ export function apply(ctx: Context, config: Config): void {
     isConcurrencySafe: () => true,
     presentCall: () => ({ card: 'generic', title: '列出可发消息的会话', kind: 'read' }),
     async execute(args, exec) {
-      const input = args as { query?: unknown, limit?: unknown }
+      const input = args as { query?: unknown, workspace?: unknown, includeArchived?: unknown, limit?: unknown }
       const requested = input.limit === undefined ? DEFAULT_LIMIT : Number(input.limit)
       const limit = Number.isSafeInteger(requested) && requested > 0
         ? Math.min(requested, MAX_LIMIT)
         : DEFAULT_LIMIT
       const query = (typeof input.query === 'string' ? input.query : '').trim().toLowerCase()
-      const rows = await collectSessions(ctx, exec as ExecLike, query)
+      const workspace = (typeof input.workspace === 'string' ? input.workspace : '').trim()
+      const includeArchived = input.includeArchived !== false
+      const rows = await collectSessions(ctx, exec as ExecLike, { query, workspace, includeArchived })
       return {
         sessions: rows.slice(0, limit),
         total: rows.length,
@@ -441,6 +492,7 @@ export function apply(ctx: Context, config: Config): void {
 
   register({
     name: 'session_models',
+    host: 'independent',
     description: MODELS_DESCRIPTION,
     parameters: {
       type: 'object',
@@ -532,6 +584,7 @@ export function apply(ctx: Context, config: Config): void {
 
   register({
     name: 'session_presets',
+    host: 'independent',
     description: PRESETS_DESCRIPTION,
     parameters: {
       type: 'object',
@@ -583,6 +636,7 @@ export function apply(ctx: Context, config: Config): void {
 
   register({
     name: 'session_send',
+    host: 'independent',
     description: SEND_DESCRIPTION,
     parameters: {
       type: 'object',
@@ -705,13 +759,14 @@ export function apply(ctx: Context, config: Config): void {
 
   register({
     name: 'session_create',
+    host: 'independent',
     description: CREATE_DESCRIPTION,
     parameters: {
       type: 'object',
       properties: {
         cwd: {
           type: 'string',
-          description: 'Directory the new Session owns. An absolute path, a path relative to the calling Session directory, or the name of a Workspace / Session directory or Session title the user referred to ("alpha"). Omit to reuse the calling Session directory.',
+          description: 'Directory the new Session owns. An absolute path, a path relative to the calling Session directory, or the name of a Workspace / Session directory or Session title the user referred to ("alpha"). Omit to reuse the calling Session directory. Mutually exclusive with forkFrom.',
         },
         title: {
           type: 'string',
@@ -721,9 +776,18 @@ export function apply(ctx: Context, config: Config): void {
           type: 'string',
           description: 'First message delivered to the new Session as a handoff, so it starts with the task. Required: a Session that never received an event stays blank and never appears in the sidebar.',
         },
+        forkFrom: {
+          type: 'string',
+          description: 'Branch an existing Session with its conversation history instead of starting blank. Pass "self" for the calling Session, or a Session id or exact title. Inherits the source Workspace and Agent preset; cannot be combined with cwd or agentPreset.',
+        },
+        forkAtSeq: {
+          type: 'integer',
+          minimum: 0,
+          description: 'Optional inclusive event sequence number to cut the forked history at (requires forkFrom). Omit to fork at the latest completed turn boundary.',
+        },
         agentPreset: {
           type: 'string',
-          description: 'Agent preset for the new Session: an exact preset id, or the name the user called the preset by. A miss fails with the preset roster attached. Omit to use the configured default.',
+          description: 'Agent preset for the new Session: an exact preset id, or the name the user called the preset by. A miss fails with the preset roster attached. Omit to use the configured default. Mutually exclusive with forkFrom.',
         },
         provider: {
           type: 'string',
@@ -752,6 +816,10 @@ export function apply(ctx: Context, config: Config): void {
           sessionId: { type: 'string' },
           title: { type: 'string' },
           cwd: { type: 'string' },
+          forkedFrom: {
+            type: 'string',
+            description: 'Source Session id when the new Session was forked with forkFrom.',
+          },
           model: {
             type: 'string',
             description: 'Selected model route as "provider/model" (plus " @ effort" when one was given), when the caller named a model.',
@@ -773,11 +841,15 @@ export function apply(ctx: Context, config: Config): void {
     },
     presentCall: args => ({
       card: 'generic',
-      title: '创建会话',
+      title: typeof (args as { forkFrom?: unknown })?.forkFrom === 'string' && (args as { forkFrom: string }).forkFrom.trim() !== ''
+        ? '分叉并创建会话'
+        : '创建会话',
       kind: 'other',
-      rawInput: typeof (args as { cwd?: unknown })?.cwd === 'string'
-        ? (args as { cwd: string }).cwd
-        : undefined,
+      rawInput: typeof (args as { forkFrom?: unknown })?.forkFrom === 'string' && (args as { forkFrom: string }).forkFrom.trim() !== ''
+        ? (args as { forkFrom: string }).forkFrom
+        : typeof (args as { cwd?: unknown })?.cwd === 'string'
+          ? (args as { cwd: string }).cwd
+          : undefined,
     }),
     presentResult: (args, result) => result.isError ? undefined : {
       card: 'generic',
@@ -793,6 +865,8 @@ export function apply(ctx: Context, config: Config): void {
         cwd?: unknown
         title?: unknown
         message?: unknown
+        forkFrom?: unknown
+        forkAtSeq?: unknown
         agentPreset?: unknown
         provider?: unknown
         model?: unknown
@@ -811,6 +885,24 @@ export function apply(ctx: Context, config: Config): void {
           + 'or create the empty conversation with the sidebar button.',
         )
       }
+      const forkFromRaw = typeof input.forkFrom === 'string' ? input.forkFrom.trim() : ''
+      const requested = typeof input.cwd === 'string' ? input.cwd.trim() : ''
+      const requestedPreset = typeof input.agentPreset === 'string' ? input.agentPreset.trim() : ''
+      if (input.forkAtSeq !== undefined && forkFromRaw === '') {
+        throw new Error('session_create forkAtSeq requires forkFrom')
+      }
+      let forkAtSeq: number | undefined
+      if (input.forkAtSeq !== undefined) {
+        const parsedSeq = Number(input.forkAtSeq)
+        if (!Number.isSafeInteger(parsedSeq) || parsedSeq < 0) {
+          throw new Error('session_create forkAtSeq must be a non-negative safe integer')
+        }
+        forkAtSeq = parsedSeq
+      }
+      if (forkFromRaw !== '' && (requested !== '' || requestedPreset !== '')) {
+        throw new Error('session_create cannot combine forkFrom with cwd or agentPreset; a forked Session inherits its source Workspace and preset')
+      }
+
       // A named model is validated against the live catalog before the Session
       // exists: a miss must cost nothing, and the retry must carry the ids.
       // An omitted effort is completed from what the Host already knows —
@@ -823,18 +915,8 @@ export function apply(ctx: Context, config: Config): void {
       // miss-costs-nothing rule: before the Session exists, and against the
       // display names users actually say, so "the coding preset" lands on its
       // preset without the calling model guessing a slug id.
-      const requestedPreset = typeof input.agentPreset === 'string' ? input.agentPreset.trim() : ''
       const agentPreset = requestedPreset === '' ? undefined : await resolveAgentPreset(ctx, requestedPreset)
-      // Omitted cwd inherits the calling Session's directory. Passing nothing
-      // through would let the controller fall back to the profile directory,
-      // which puts the new Session in the wrong workspace (or none at all).
-      const requested = typeof input.cwd === 'string' ? input.cwd.trim() : ''
-      const cwd = requested !== ''
-        ? await resolveCreateDirectory(ctx, facts, requested)
-        : facts.agent?.session?.header?.cwd
-      if (cwd !== undefined && requested === '' && !await directoryExists(cwd)) {
-        throw new Error(`Session directory "${cwd}" does not exist`)
-      }
+
       const records = await ctx.sessionQuery.listSessions(facts.signal) as readonly SessionRecordLike[]
       const labels = projectedTitles(ctx, records)
       const senderId = facts.agent?.session?.id
@@ -844,25 +926,84 @@ export function apply(ctx: Context, config: Config): void {
         ...(senderTitle === undefined ? {} : { senderTitle }),
         reply: input.reply === true,
       })
-      // Register the directory as a Workspace before creating the Session, so
-      // the new Session joins that Workspace and appears in the sidebar. A
-      // Session created with a bare `cwd` belongs to no Workspace and stays
-      // outside every grouped list.
-      const registry = ctx.get('workspaceRegistry') as WorkspaceRegistryLike | undefined
-      let workspaceId: string | undefined
-      if (cwd !== undefined && registry !== undefined) {
-        try {
-          workspaceId = (await registry.create(cwd)).id
-        } catch (error: unknown) {
-          throw new Error(`Cannot register Workspace for "${cwd}": ${error instanceof Error ? error.message : String(error)}`)
+
+      let created: { readonly sessionId: string }
+      let cwd: string | undefined
+      let forkedFrom: string | undefined
+
+      if (forkFromRaw !== '') {
+        const forkHost = ctx.sessionController as unknown as SessionForkHost
+        if (typeof forkHost.fork !== 'function') {
+          throw new Error('session_create forkFrom is not supported by this Host (sessionController.fork is unavailable)')
         }
+        const archived = archivedSessionIds(ctx)
+        let sourceRecord: SessionRecordLike | undefined
+        if (forkFromRaw.toLowerCase() === 'self') {
+          if (senderId === undefined) {
+            throw new Error('session_create forkFrom "self" requires a calling Session')
+          }
+          sourceRecord = records.find(record => record.header.id === senderId)
+            ?? { header: facts.agent?.session?.header ?? { id: senderId, createdAt: Date.now() } }
+        } else {
+          const resolution = resolveTarget(records, labels, forkFromRaw, undefined)
+          if (resolution.kind === 'missing') {
+            throw new Error(`No Session matches forkFrom "${forkFromRaw}". Call session_list to find the Session id or exact title.`)
+          }
+          if (resolution.kind === 'ambiguous') {
+            throw new Error(
+              `forkFrom "${forkFromRaw}" matches ${resolution.candidates.length} Sessions: `
+              + `${renderCandidates(resolution.candidates, labels)}. `
+              + 'Call session_create again with one sessionId.',
+            )
+          }
+          if (resolution.kind === 'self') {
+            throw new Error('session_create forkFrom resolved unexpectedly')
+          }
+          sourceRecord = resolution.record
+        }
+        const sourceTitle = labels.get(sourceRecord.header.id) ?? sourceRecord.header.id
+        if (sourceRecord.header.origin === 'subagent') {
+          throw new Error(`Session "${sourceTitle}" is a delegated subagent Session and cannot be forked with session_create`)
+        }
+        if (archived.has(sourceRecord.header.id)) {
+          throw new Error(`Session "${sourceTitle}" is archived; restore it in the Web client before forking`)
+        }
+        forkedFrom = sourceRecord.header.id
+        cwd = sourceRecord.header.cwd ?? (forkedFrom === senderId ? facts.agent?.session?.header?.cwd : undefined)
+        created = await forkHost.fork({
+          sessionId: forkedFrom,
+          ...(forkAtSeq === undefined ? {} : { atSeq: forkAtSeq }),
+        })
+      } else {
+        // Omitted cwd inherits the calling Session's directory. Passing nothing
+        // through would let the controller fall back to the profile directory,
+        // which puts the new Session in the wrong workspace (or none at all).
+        cwd = requested !== ''
+          ? await resolveCreateDirectory(ctx, facts, requested)
+          : facts.agent?.session?.header?.cwd
+        if (cwd !== undefined && requested === '' && !await directoryExists(cwd)) {
+          throw new Error(`Session directory "${cwd}" does not exist`)
+        }
+        // Register the directory as a Workspace before creating the Session, so
+        // the new Session joins that Workspace and appears in the sidebar. A
+        // Session created with a bare `cwd` belongs to no Workspace and stays
+        // outside every grouped list.
+        const registry = ctx.get('workspaceRegistry') as WorkspaceRegistryLike | undefined
+        let workspaceId: string | undefined
+        if (cwd !== undefined && registry !== undefined) {
+          try {
+            workspaceId = (await registry.create(cwd)).id
+          } catch (error: unknown) {
+            throw new Error(`Cannot register Workspace for "${cwd}": ${error instanceof Error ? error.message : String(error)}`)
+          }
+        }
+        created = await ctx.sessionController.create({
+          ...(workspaceId === undefined ? (cwd === undefined ? {} : { cwd }) : { workspaceId: workspaceId as never }),
+          ...(agentPreset === undefined ? {} : { agentPreset }),
+        })
       }
-      const created = await ctx.sessionController.create({
-        ...(workspaceId === undefined ? (cwd === undefined ? {} : { cwd }) : { workspaceId: workspaceId as never }),
-        ...(agentPreset === undefined ? {} : { agentPreset }),
-      })
       const requestId = `session-create:${facts.callId}:${created.sessionId}`
-      const agent = ctx.agents.get(created.sessionId)
+      const agent = ctx.agents.get(created.sessionId as never)
       // The selection is recorded before the first message is delivered, so the
       // handoff's opening model turn already runs on the requested route, and
       // it appends only this Session's `model/selection` event — never the
@@ -880,6 +1021,7 @@ export function apply(ctx: Context, config: Config): void {
         } catch (error: unknown) {
           return {
             sessionId: created.sessionId,
+            ...(forkedFrom === undefined ? {} : { forkedFrom }),
             delivered: false,
             persisted: false,
             requestId,
@@ -905,6 +1047,7 @@ export function apply(ctx: Context, config: Config): void {
         sessionId: created.sessionId,
         ...(title === undefined ? {} : { title }),
         ...(cwd === undefined ? {} : { cwd }),
+        ...(forkedFrom === undefined ? {} : { forkedFrom }),
         ...(route === undefined ? {} : { model: describeModelRoute(route) }),
         ...(agentPreset === undefined ? {} : { preset: agentPreset }),
         delivered: receipt.accepted, persisted: receipt.persisted, requestId, status: receipt.status,
@@ -914,6 +1057,7 @@ export function apply(ctx: Context, config: Config): void {
 
   register({
     name: 'session_read',
+    host: 'independent',
     description: READ_DESCRIPTION,
     parameters: {
       type: 'object',
@@ -1611,35 +1755,187 @@ async function deliverToSession(
   return { accepted: true, persisted, status: 'accepted' }
 }
 
+/** Options for filtering a `session_list` projection. */
+interface ListFilterOptions {
+  readonly query: string
+  readonly workspace: string
+  readonly includeArchived: boolean
+}
+
 /**
  * Project the Sessions this caller may address, without the calling Session.
+ * When activity metadata (`lastPromptAt`) is available from the Host, orders by
+ * latest activity descending; otherwise preserves the Host listing order.
  * @param ctx - Host context.
  * @param exec - tool execution facts.
- * @param query - lowercased filter text, or an empty string for all rows.
- * @returns rows ordered newest first.
+ * @param options - query, workspace, and archive filter options.
+ * @returns projected Session rows.
  */
-async function collectSessions(ctx: Context, exec: ExecLike, query: string): Promise<SessionRow[]> {
-  const records = await ctx.sessionQuery.listSessions(exec.signal) as readonly SessionRecordLike[]
+async function collectSessions(ctx: Context, exec: ExecLike, options: ListFilterOptions): Promise<SessionRow[]> {
+  const registry = ctx.get('workspaceRegistry') as WorkspaceRegistryLike | undefined
+  const workspaces = safeWorkspaceList(registry)
+  let records: readonly SessionRecordLike[]
+  let workspaceFilterIds: ReadonlySet<string> | undefined
+  let workspaceFilterPaths: ReadonlySet<string> | undefined
+
+  if (options.workspace !== '') {
+    const matched = matchWorkspaces(workspaces, options.workspace)
+    if (matched.length === 0) return []
+    const memberIds = new Set<string>()
+    const memberPaths = new Set<string>()
+    const headerRecords: SessionRecordLike[] = []
+    let usedHeaderFastPath = true
+    for (const workspace of matched) {
+      if (workspace.path !== '') memberPaths.add(pathKey(workspace.path))
+      if (Array.isArray(workspace.sessionIds)) {
+        for (const id of workspace.sessionIds) memberIds.add(id)
+      }
+      if (typeof workspace.getSessionHeaders === 'function') {
+        try {
+          for (const header of workspace.getSessionHeaders()) headerRecords.push({ header })
+        } catch {
+          usedHeaderFastPath = false
+        }
+      } else {
+        usedHeaderFastPath = false
+      }
+    }
+    if (usedHeaderFastPath) {
+      const seen = new Set<string>()
+      records = headerRecords.filter(record => {
+        if (seen.has(record.header.id)) return false
+        seen.add(record.header.id)
+        return true
+      })
+    } else {
+      records = await ctx.sessionQuery.listSessions(exec.signal) as readonly SessionRecordLike[]
+      workspaceFilterIds = memberIds
+      workspaceFilterPaths = memberPaths
+    }
+  } else {
+    records = await ctx.sessionQuery.listSessions(exec.signal) as readonly SessionRecordLike[]
+  }
+
   const archived = archivedSessionIds(ctx)
-  const labels = projectedTitles(ctx, records)
+  const infoById = projectedSessionInfo(ctx, records)
+  const presets = ctx.get('agentPresets') as AgentPresetsLike | undefined
+  const workspaceBySession = sessionWorkspaceIndex(workspaces)
   const self = exec.agent?.session?.id
-  const rows: SessionRow[] = []
-  for (const record of records) {
+  const entries: { readonly row: SessionRow, readonly activity: number, readonly index: number }[] = []
+  let hasActivityMetadata = false
+
+  for (let index = 0; index < records.length; index++) {
+    const record = records[index]
+    if (record === undefined) continue
     const { header } = record
     if (self !== undefined && header.id === self) continue
     if (header.origin === 'side') continue
+    const isArchived = archived.has(header.id)
+    if (!options.includeArchived && isArchived) continue
+    if (workspaceFilterIds !== undefined || workspaceFilterPaths !== undefined) {
+      const byId = workspaceFilterIds?.has(header.id) === true
+      const byPath = header.cwd !== undefined && workspaceFilterPaths?.has(pathKey(header.cwd)) === true
+      if (!byId && !byPath) continue
+    }
+    const info = infoById.get(header.id)
+    const liveAgent = ctx.agents.get(header.id as never) as (Agent & { readonly status?: unknown }) | undefined
+    const running = liveAgent?.status === 'running'
+    const composedPreset = liveAgent !== undefined && typeof presets?.composedPreset === 'function'
+      ? safeComposedPreset(presets, liveAgent.ctx)
+      : undefined
+    const agentPreset = composedPreset ?? info?.agentPreset
+    const workspaceId = workspaceBySession.bySessionId.get(header.id)
+      ?? (header.cwd === undefined ? undefined : workspaceBySession.byPath.get(pathKey(header.cwd)))
+    const lastPromptAt = info?.lastPromptAt
+    if (lastPromptAt !== undefined) hasActivityMetadata = true
+    const updatedAt = lastPromptAt === undefined
+      ? undefined
+      : Math.max(header.createdAt, lastPromptAt)
     const row: SessionRow = {
       sessionId: header.id,
-      title: labels.get(header.id) ?? header.id,
+      title: info?.title ?? header.id,
       createdAt: header.createdAt,
+      ...(updatedAt === undefined ? {} : { updatedAt }),
       ...(header.cwd === undefined ? {} : { cwd: header.cwd }),
-      ...(archived.has(header.id) ? { archived: true } : {}),
+      ...(workspaceId === undefined ? {} : { workspaceId }),
+      ...(running ? { running: true } : {}),
+      ...(agentPreset === undefined ? {} : { agentPreset }),
+      ...(isArchived ? { archived: true } : {}),
       ...(header.origin === 'subagent' ? { delegated: true } : {}),
     }
-    if (query !== '' && !matchesQuery(row, query)) continue
-    rows.push(row)
+    if (options.query !== '' && !matchesQuery(row, options.query)) continue
+    entries.push({ row, activity: updatedAt ?? header.createdAt, index })
   }
-  return rows
+
+  if (hasActivityMetadata) {
+    entries.sort((left, right) => right.activity - left.activity || left.index - right.index)
+  }
+  return entries.map(entry => entry.row)
+}
+
+/**
+ * Safely read registered Workspaces without breaking when a registry is absent or throws.
+ * @param registry - optional Workspace registry.
+ * @returns registered Workspaces, or an empty array.
+ */
+function safeWorkspaceList(registry: WorkspaceRegistryLike | undefined): readonly WorkspaceLike[] {
+  if (typeof registry?.list !== 'function') return []
+  try {
+    return registry.list()
+  } catch {
+    return []
+  }
+}
+
+/**
+ * Match Workspaces against an id, title, path, or directory tail.
+ * @param workspaces - registered Workspaces.
+ * @param filter - non-empty caller filter string.
+ * @returns matching Workspaces.
+ */
+function matchWorkspaces(workspaces: readonly WorkspaceLike[], filter: string): readonly WorkspaceLike[] {
+  const byId = workspaces.filter(workspace => workspace.id === filter)
+  if (byId.length > 0) return byId
+  return workspaces.filter(workspace => directoryMatches({
+    path: workspace.path,
+    ...(typeof workspace.title === 'string' && workspace.title !== '' ? { title: workspace.title } : {}),
+  }, filter))
+}
+
+/**
+ * Build fast lookup maps from Session id and normalized path to Workspace id.
+ * @param workspaces - registered Workspaces.
+ * @returns session-id and path lookup tables.
+ */
+function sessionWorkspaceIndex(workspaces: readonly WorkspaceLike[]): {
+  readonly bySessionId: Map<string, string>
+  readonly byPath: Map<string, string>
+} {
+  const bySessionId = new Map<string, string>()
+  const byPath = new Map<string, string>()
+  for (const workspace of workspaces) {
+    if (typeof workspace.id !== 'string' || workspace.id === '') continue
+    if (workspace.path !== '') {
+      const key = pathKey(workspace.path)
+      if (!byPath.has(key)) byPath.set(key, workspace.id)
+    }
+    if (Array.isArray(workspace.sessionIds)) {
+      for (const sessionId of workspace.sessionIds) {
+        if (!bySessionId.has(sessionId)) bySessionId.set(sessionId, workspace.id)
+      }
+    }
+  }
+  return { bySessionId, byPath }
+}
+
+/** Read a live Agent's composed preset without propagating registry failures. */
+function safeComposedPreset(presets: AgentPresetsLike, agentCtx: Context): string | undefined {
+  try {
+    const id = presets.composedPreset?.(agentCtx)
+    return typeof id === 'string' && id !== '' ? id : undefined
+  } catch {
+    return undefined
+  }
 }
 
 /**
@@ -1655,44 +1951,88 @@ function matchesQuery(row: SessionRow, query: string): boolean {
 }
 
 /**
- * Read display titles from Session projections without folding any log.
- * Attached Sessions answer from their live cut; cold Sessions use the
- * projection cache when it is composed, otherwise they stay titled by id.
+ * Read display titles, latest prompt timestamps, and recorded presets from
+ * Session projections without folding any log.
+ * Attached Sessions answer from their live cut and `sessionQuery.getListMetadata`;
+ * cold Sessions read the current-format projection cache first, falling back to
+ * `{ acceptLowerFormatVersion: true }` for lower-format titles and then to the
+ * legacy 0.2 projection cache service.
  * @param ctx - Host context.
  * @param records - listed logical Sessions.
- * @returns display title per Session id.
+ * @returns projected metadata per Session id.
  */
-function projectedTitles(ctx: Context, records: readonly SessionRecordLike[]): Map<string, string> {
+function projectedSessionInfo(ctx: Context, records: readonly SessionRecordLike[]): Map<string, ProjectedSessionInfo> {
   const projections = ctx.get('sessionProjections') as ProjectionsLike | undefined
   const cache = ctx.get('sessionProjectionCache') as ProjectionCacheLike | undefined
+  const listMetadataHost = ctx.sessionQuery as unknown as SessionListMetadataHost | undefined
   const attached = new Map(ctx.sessions.list().map(session => [session.id as string, session]))
-  const keys = ['title', 'subagent']
-  const labels = new Map<string, string>()
+  const liveKeys = ['title', 'subagent', 'agentPreset']
+  const coldKeys = ['title', 'subagent', 'sessionListMetadata', 'agentPreset']
+  const lowerVersionKeys = ['title', 'subagent']
+  const infoById = new Map<string, ProjectedSessionInfo>()
+
   for (const record of records) {
     const session = attached.get(record.header.id)
-    let snapshot
+    let snapshot: { readonly values?: ProjectionValues; readonly error?: unknown } | undefined
+    let lastPromptAt: number | undefined
     try {
-      if (session !== undefined && projections !== undefined) {
-        snapshot = typeof projections.getProjections === 'function'
-          ? projections.getProjections(session, keys)
-          : projections.snapshot?.(session, keys)
+      if (session !== undefined) {
+        if (projections !== undefined) {
+          snapshot = typeof projections.getProjections === 'function'
+            ? projections.getProjections(session, liveKeys)
+            : projections.snapshot?.(session, liveKeys)
+        }
+        if (typeof listMetadataHost?.getListMetadata === 'function') {
+          const raw = listMetadataHost.getListMetadata(session)?.lastPromptAt
+          if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) lastPromptAt = raw
+        }
+      } else if (typeof projections?.getProjectionsFromCache === 'function') {
+        snapshot = projections.getProjectionsFromCache(record.header, coldKeys)
+          ?? projections.getProjectionsFromCache(record.header, lowerVersionKeys, { acceptLowerFormatVersion: true })
       } else {
-        snapshot = typeof projections?.getProjectionsFromCache === 'function'
-          ? projections.getProjectionsFromCache(record.header, keys)
-          : cache?.cachedSnapshot?.(record.header, keys)
+        snapshot = cache?.cachedSnapshot?.(record.header, lowerVersionKeys)
       }
     } catch {
-      // A projection that cannot answer for this Session keeps the id as its title.
+      // A projection that cannot answer for this Session falls back to defaults.
       snapshot = undefined
     }
-    const values = snapshot?.values
+    const values = snapshot !== undefined && snapshot.error === undefined ? snapshot.values : undefined
     const title = typeof values?.title === 'string' ? values.title : undefined
     const subagent = values?.subagent
     const label = subagent !== null && typeof subagent === 'object'
       && typeof (subagent as { label?: unknown }).label === 'string'
       ? (subagent as { label: string }).label
       : title
-    if (label !== undefined) labels.set(record.header.id, label)
+    if (lastPromptAt === undefined) {
+      const cachedPromptAt = values?.sessionListMetadata?.lastPromptAt
+      if (typeof cachedPromptAt === 'number' && Number.isFinite(cachedPromptAt) && cachedPromptAt > 0) {
+        lastPromptAt = cachedPromptAt
+      }
+    }
+    const agentPreset = typeof values?.agentPreset === 'string' && values.agentPreset !== ''
+      ? values.agentPreset
+      : undefined
+    if (label !== undefined || lastPromptAt !== undefined || agentPreset !== undefined) {
+      infoById.set(record.header.id, {
+        ...(label === undefined ? {} : { title: label }),
+        ...(lastPromptAt === undefined ? {} : { lastPromptAt }),
+        ...(agentPreset === undefined ? {} : { agentPreset }),
+      })
+    }
+  }
+  return infoById
+}
+
+/**
+ * Read display titles from Session projections without folding any log.
+ * @param ctx - Host context.
+ * @param records - listed logical Sessions.
+ * @returns display title per Session id.
+ */
+function projectedTitles(ctx: Context, records: readonly SessionRecordLike[]): Map<string, string> {
+  const labels = new Map<string, string>()
+  for (const [id, info] of projectedSessionInfo(ctx, records)) {
+    if (info.title !== undefined) labels.set(id, info.title)
   }
   return labels
 }
