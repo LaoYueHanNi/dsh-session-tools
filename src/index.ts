@@ -226,10 +226,28 @@ interface SessionRow {
   readonly delegated?: boolean
 }
 
-/** One durable Workspace, reduced to the directory, title, and member ids this plugin reads. */
+/** One directory resource inside a DSH 0.4+ Workspace environment. */
+interface EnvironmentResourceLike {
+  readonly kind?: unknown
+  readonly path?: unknown
+}
+
+/** Minimal DSH 0.4+ Workspace environment snapshot. */
+interface EnvironmentLike {
+  readonly resources?: readonly EnvironmentResourceLike[]
+}
+
+/** Minimal DSH 0.4+ environment store on `ctx.workspaceRegistry.environments`. */
+interface WorkspaceEnvironmentsLike {
+  mainDirectory?(id: string): string
+  get?(id: string): EnvironmentLike | undefined
+}
+
+/** One durable Workspace across DSH 0.2/0.3 (`path`) and DSH 0.4+ (`defaultEnvironmentId`). */
 interface WorkspaceLike {
   readonly id?: string
-  readonly path: string
+  readonly path?: string
+  readonly defaultEnvironmentId?: string
   readonly title?: string
   readonly sessionIds?: readonly string[]
   getSessionHeaders?(): readonly SessionHeaderLike[]
@@ -239,6 +257,7 @@ interface WorkspaceLike {
 interface WorkspaceRegistryLike {
   create(cwd: string): Promise<{ readonly id: string }>
   readonly archivedSessionIds?: readonly string[]
+  readonly environments?: WorkspaceEnvironmentsLike
   list?(): readonly WorkspaceLike[]
   get?(id: string): WorkspaceLike | undefined
   resolveByPath?(path: string): Promise<unknown>
@@ -319,6 +338,16 @@ interface AgentPresetsLike {
 interface KnownDirectory {
   readonly path: string
   readonly title?: string
+  /** Set for DSH 0.4+ environment-backed Workspaces so shared-directory disambiguation preserves the matched Workspace id. */
+  readonly workspaceId?: string
+  /** Main directory of the matched Workspace when this entry represents an additional environment directory. */
+  readonly workspaceMainPath?: string
+}
+
+/** Resolved creation target directory and optional pre-resolved Workspace id. */
+interface ResolvedCreateTarget {
+  readonly cwd: string
+  readonly workspaceId?: string
 }
 
 /** Projection reader used to answer display metadata (supports 0.3 `getProjections`/`getProjectionsFromCache` and 0.2 `snapshot`). */
@@ -978,19 +1007,25 @@ export function apply(ctx: Context, config: Config): void {
         // Omitted cwd inherits the calling Session's directory. Passing nothing
         // through would let the controller fall back to the profile directory,
         // which puts the new Session in the wrong workspace (or none at all).
-        cwd = requested !== ''
-          ? await resolveCreateDirectory(ctx, facts, requested)
-          : facts.agent?.session?.header?.cwd
-        if (cwd !== undefined && requested === '' && !await directoryExists(cwd)) {
-          throw new Error(`Session directory "${cwd}" does not exist`)
+        let workspaceId: string | undefined
+        if (requested !== '') {
+          const resolvedTarget = await resolveCreateDirectory(ctx, facts, requested)
+          cwd = resolvedTarget.cwd
+          workspaceId = resolvedTarget.workspaceId
+        } else {
+          cwd = facts.agent?.session?.header?.cwd
+          if (cwd !== undefined && !await directoryExists(cwd)) {
+            throw new Error(`Session directory "${cwd}" does not exist`)
+          }
         }
         // Register the directory as a Workspace before creating the Session, so
         // the new Session joins that Workspace and appears in the sidebar. A
         // Session created with a bare `cwd` belongs to no Workspace and stays
-        // outside every grouped list.
+        // outside every grouped list. When an environment-backed Workspace was
+        // uniquely matched by name, pass its workspaceId directly so shared-
+        // directory Workspaces do not collapse onto the first registry entry.
         const registry = ctx.get('workspaceRegistry') as WorkspaceRegistryLike | undefined
-        let workspaceId: string | undefined
-        if (cwd !== undefined && registry !== undefined) {
+        if (workspaceId === undefined && cwd !== undefined && registry !== undefined) {
           try {
             workspaceId = (await registry.create(cwd)).id
           } catch (error: unknown) {
@@ -1555,15 +1590,18 @@ function resolveDirectory(exec: ExecLike, value: string): string {
  * @param requested - caller-supplied directory or name.
  * @returns an existing absolute directory.
  */
-async function resolveCreateDirectory(ctx: Context, exec: ExecLike, requested: string): Promise<string> {
+async function resolveCreateDirectory(ctx: Context, exec: ExecLike, requested: string): Promise<ResolvedCreateTarget> {
   const direct = resolveDirectory(exec, requested)
-  if (await directoryExists(direct)) return direct
+  if (await directoryExists(direct)) return { cwd: direct }
 
   const known = await knownDirectories(ctx, exec)
   const paths: string[] = []
+  const matchedEntries: KnownDirectory[] = []
   for (const entry of known) {
     if (!directoryMatches(entry, requested)) continue
-    if (!paths.includes(entry.path)) paths.push(entry.path)
+    matchedEntries.push(entry)
+    const canonicalPath = entry.workspaceMainPath ?? entry.path
+    if (!paths.includes(canonicalPath)) paths.push(canonicalPath)
   }
 
   if (paths.length > 1) {
@@ -1573,7 +1611,17 @@ async function resolveCreateDirectory(ctx: Context, exec: ExecLike, requested: s
     )
   }
   const only = paths[0]
-  if (only !== undefined && await directoryExists(only)) return only
+  if (only !== undefined && await directoryExists(only)) {
+    const matchedWorkspaceIds = new Set(
+      matchedEntries
+        .map(entry => entry.workspaceId)
+        .filter((id): id is string => typeof id === 'string' && id !== ''),
+    )
+    const uniqueWorkspaceId = matchedWorkspaceIds.size === 1 ? [...matchedWorkspaceIds][0] : undefined
+    return uniqueWorkspaceId === undefined
+      ? { cwd: only }
+      : { cwd: only, workspaceId: uniqueWorkspaceId }
+  }
 
   const inherited = exec.agent?.session?.header?.cwd
   throw new Error(
@@ -1604,6 +1652,69 @@ async function directoryExists(path: string): Promise<boolean> {
 }
 
 /**
+ * Read the main directory of one Workspace across DSH 0.4+ (`environments.mainDirectory`)
+ * and DSH 0.2/0.3 (`workspace.path`).
+ * @param registry - optional Workspace registry owning `environments`.
+ * @param workspace - Workspace record.
+ * @returns physical main directory, or undefined when unreadable.
+ */
+function workspaceMainDirectory(
+  registry: WorkspaceRegistryLike | undefined,
+  workspace: WorkspaceLike,
+): string | undefined {
+  if (typeof workspace.defaultEnvironmentId === 'string' && workspace.defaultEnvironmentId !== '') {
+    try {
+      const main = registry?.environments?.mainDirectory?.(workspace.defaultEnvironmentId)
+      if (typeof main === 'string' && main !== '') return main
+    } catch {
+      // Missing environment record falls back to resources or legacy `path`.
+    }
+    try {
+      const firstDir = registry?.environments?.get?.(workspace.defaultEnvironmentId)?.resources?.find(
+        resource => resource?.kind === 'dir' && typeof resource.path === 'string' && resource.path !== '',
+      )
+      if (typeof firstDir?.path === 'string') return firstDir.path
+    } catch {
+      // Fall back to legacy `path` below.
+    }
+  }
+  return typeof workspace.path === 'string' && workspace.path !== '' ? workspace.path : undefined
+}
+
+/**
+ * Read every directory owned by one Workspace's default environment (main directory first),
+ * falling back to legacy `workspace.path` on DSH 0.2/0.3.
+ * @param registry - optional Workspace registry owning `environments`.
+ * @param workspace - Workspace record.
+ * @returns ordered, deduplicated directory paths.
+ */
+function workspaceDirectories(
+  registry: WorkspaceRegistryLike | undefined,
+  workspace: WorkspaceLike,
+): readonly string[] {
+  const dirs: string[] = []
+  const push = (candidate: unknown): void => {
+    if (typeof candidate === 'string' && candidate !== '' && !dirs.includes(candidate)) {
+      dirs.push(candidate)
+    }
+  }
+  push(workspaceMainDirectory(registry, workspace))
+  if (typeof workspace.defaultEnvironmentId === 'string' && workspace.defaultEnvironmentId !== '') {
+    try {
+      const resources = registry?.environments?.get?.(workspace.defaultEnvironmentId)?.resources
+      if (Array.isArray(resources)) {
+        for (const resource of resources) {
+          if (resource?.kind === 'dir') push(resource.path)
+        }
+      }
+    } catch {
+      // Keep the already resolved main directory.
+    }
+  }
+  return dirs
+}
+
+/**
  * The directories this Host can name: registered Workspaces, then the working
  * directory of every listed Session.
  * @param ctx - Host context.
@@ -1616,11 +1727,28 @@ async function knownDirectories(ctx: Context, exec: ExecLike): Promise<readonly 
   if (typeof registry?.list === 'function') {
     try {
       for (const workspace of registry.list()) {
-        if (typeof workspace?.path !== 'string' || workspace.path === '') continue
+        if (workspace === undefined || workspace === null) continue
+        const dirs = workspaceDirectories(registry, workspace)
+        const mainDir = dirs[0]
+        if (mainDir === undefined) continue
+        const isEnvironmentBacked = typeof workspace.defaultEnvironmentId === 'string'
+          && workspace.defaultEnvironmentId !== ''
+          && registry.environments !== undefined
+        const workspaceId = isEnvironmentBacked && typeof workspace.id === 'string' && workspace.id !== ''
+          ? workspace.id
+          : undefined
+        const title = typeof workspace.title === 'string' && workspace.title !== '' ? workspace.title : undefined
         known.push({
-          path: workspace.path,
-          ...(typeof workspace.title === 'string' && workspace.title !== '' ? { title: workspace.title } : {}),
+          path: mainDir,
+          ...(title === undefined ? {} : { title }),
+          ...(workspaceId === undefined ? {} : { workspaceId }),
         })
+        for (const extraDir of dirs.slice(1)) {
+          known.push({
+            path: extraDir,
+            ...(workspaceId === undefined ? {} : { workspaceId, workspaceMainPath: mainDir }),
+          })
+        }
       }
     } catch {
       // An unavailable registry leaves only the Session directories below.
@@ -1779,16 +1907,19 @@ async function collectSessions(ctx: Context, exec: ExecLike, options: ListFilter
   let workspaceFilterPaths: ReadonlySet<string> | undefined
 
   if (options.workspace !== '') {
-    const matched = matchWorkspaces(workspaces, options.workspace)
+    const matched = matchWorkspaces(registry, workspaces, options.workspace)
     if (matched.length === 0) return []
     const memberIds = new Set<string>()
     const memberPaths = new Set<string>()
     const headerRecords: SessionRecordLike[] = []
     let usedHeaderFastPath = true
     for (const workspace of matched) {
-      if (workspace.path !== '') memberPaths.add(pathKey(workspace.path))
       if (Array.isArray(workspace.sessionIds)) {
         for (const id of workspace.sessionIds) memberIds.add(id)
+      } else {
+        for (const dir of workspaceDirectories(registry, workspace)) {
+          memberPaths.add(pathKey(dir))
+        }
       }
       if (typeof workspace.getSessionHeaders === 'function') {
         try {
@@ -1819,7 +1950,7 @@ async function collectSessions(ctx: Context, exec: ExecLike, options: ListFilter
   const archived = archivedSessionIds(ctx)
   const infoById = projectedSessionInfo(ctx, records)
   const presets = ctx.get('agentPresets') as AgentPresetsLike | undefined
-  const workspaceBySession = sessionWorkspaceIndex(workspaces)
+  const workspaceBySession = sessionWorkspaceIndex(registry, workspaces)
   const self = exec.agent?.session?.id
   const entries: { readonly row: SessionRow, readonly activity: number, readonly index: number }[] = []
   let hasActivityMetadata = false
@@ -1888,41 +2019,71 @@ function safeWorkspaceList(registry: WorkspaceRegistryLike | undefined): readonl
 }
 
 /**
- * Match Workspaces against an id, title, path, or directory tail.
+ * Match Workspaces against an id, title, path, or directory tail (covering all
+ * environment directories on DSH 0.4+ and legacy `workspace.path` on 0.2/0.3).
+ * @param registry - optional Workspace registry owning `environments`.
  * @param workspaces - registered Workspaces.
  * @param filter - non-empty caller filter string.
  * @returns matching Workspaces.
  */
-function matchWorkspaces(workspaces: readonly WorkspaceLike[], filter: string): readonly WorkspaceLike[] {
+function matchWorkspaces(
+  registry: WorkspaceRegistryLike | undefined,
+  workspaces: readonly WorkspaceLike[],
+  filter: string,
+): readonly WorkspaceLike[] {
   const byId = workspaces.filter(workspace => workspace.id === filter)
   if (byId.length > 0) return byId
-  return workspaces.filter(workspace => directoryMatches({
-    path: workspace.path,
-    ...(typeof workspace.title === 'string' && workspace.title !== '' ? { title: workspace.title } : {}),
-  }, filter))
+  const wanted = nameKey(filter)
+  return workspaces.filter(workspace => {
+    const title = typeof workspace.title === 'string' && workspace.title !== '' ? workspace.title : undefined
+    if (title !== undefined && wanted !== '' && nameKey(title) === wanted) return true
+    const dirs = workspaceDirectories(registry, workspace)
+    return dirs.some(dir => directoryMatches({
+      path: dir,
+      ...(title === undefined ? {} : { title }),
+    }, filter))
+  })
 }
 
 /**
- * Build fast lookup maps from Session id and normalized path to Workspace id.
+ * Build fast lookup maps from Session id and unique normalized directory path to Workspace id.
+ * Membership (`sessionIds`) is authoritative; path fallback only records a directory when
+ * exactly one Workspace claims it, avoiding misattribution when DSH 0.4+ Workspaces share a directory.
+ * @param registry - optional Workspace registry owning `environments`.
  * @param workspaces - registered Workspaces.
- * @returns session-id and path lookup tables.
+ * @returns session-id and unique-path lookup tables.
  */
-function sessionWorkspaceIndex(workspaces: readonly WorkspaceLike[]): {
+function sessionWorkspaceIndex(
+  registry: WorkspaceRegistryLike | undefined,
+  workspaces: readonly WorkspaceLike[],
+): {
   readonly bySessionId: Map<string, string>
   readonly byPath: Map<string, string>
 } {
   const bySessionId = new Map<string, string>()
-  const byPath = new Map<string, string>()
+  const ownersByPath = new Map<string, Set<string>>()
   for (const workspace of workspaces) {
     if (typeof workspace.id !== 'string' || workspace.id === '') continue
-    if (workspace.path !== '') {
-      const key = pathKey(workspace.path)
-      if (!byPath.has(key)) byPath.set(key, workspace.id)
+    for (const dir of workspaceDirectories(registry, workspace)) {
+      const key = pathKey(dir)
+      let owners = ownersByPath.get(key)
+      if (owners === undefined) {
+        owners = new Set<string>()
+        ownersByPath.set(key, owners)
+      }
+      owners.add(workspace.id)
     }
     if (Array.isArray(workspace.sessionIds)) {
       for (const sessionId of workspace.sessionIds) {
         if (!bySessionId.has(sessionId)) bySessionId.set(sessionId, workspace.id)
       }
+    }
+  }
+  const byPath = new Map<string, string>()
+  for (const [key, owners] of ownersByPath) {
+    if (owners.size === 1) {
+      const [only] = owners
+      if (only !== undefined) byPath.set(key, only)
     }
   }
   return { bySessionId, byPath }

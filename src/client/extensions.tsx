@@ -285,6 +285,30 @@ function TargetSessionChip({
   )
 }
 
+/**
+ * Draft reference chip icon rendered inside the composer for `session-tool-target`
+ * references on DSH 0.4.0-alpha.2+ (`conversation.input.reference.icon`).
+ * Older hosts that do not declare this slot automatically fall back to the
+ * chip's `appearance: 'session'` glyph.
+ */
+function DraftTargetReferenceIcon({
+  size,
+  className,
+  icon,
+}: {
+  readonly size?: number
+  readonly className?: string
+  readonly icon: (props: Record<string, unknown>) => unknown
+}) {
+  const dimension = typeof size === 'number' && Number.isFinite(size) && size > 0 ? size : 14
+  return icon({
+    width: dimension,
+    height: dimension,
+    ...(className === undefined ? {} : { className }),
+    style: { flex: 'none' },
+  }) as React.ReactElement
+}
+
 interface SelectionActionProps {
   readonly sessionId: string
   readonly readText: () => string | null
@@ -373,26 +397,36 @@ function aggregateHandoffTargets(receipts: readonly Receipt[]): readonly Handoff
 
 /**
  * Build `SessionPanelActivityItem` rows for one Session from its own chat
- * snapshot and the already-synced Session list snapshot (never reading target content).
+ * snapshot and the already-synced Session/Workspace snapshots (never reading target content).
+ * Sessions permanently deleted (`byId` missing once ready) or archived omit `goto`
+ * so the Session panel never offers a dead navigation button.
  */
 function buildPanelActivityItems(
   snapshot: ChatSnapshot | undefined,
   sessionsList: ClientSessionList | undefined,
+  workspacesList: ClientWorkspaceList | undefined,
   openSession: ((id: SessionId) => void) | undefined,
   t: (key: string, arg?: string) => string,
 ): readonly PanelActivityItem[] {
   const targets = aggregateHandoffTargets(collectAllReceipts(snapshot))
   if (targets.length === 0) return []
-  const byId = sessionsList?.getSnapshot()?.byId
+  const sessionsSnapshot = sessionsList?.getSnapshot()
+  const byId = sessionsSnapshot?.byId
+  const listReady = sessionsSnapshot?.phase === 'ready'
+  const archivedRaw = workspacesList?.getSnapshot()?.archivedSessionIds
+  const archived = Array.isArray(archivedRaw) && archivedRaw.length > 0 ? new Set(archivedRaw) : null
   return targets.map(target => {
     const live = byId?.[target.sessionId]
+    const isMissing = listReady && live === undefined
+    const isArchived = archived?.has(target.sessionId) === true
+    const navigable = typeof openSession === 'function' && !isMissing && !isArchived
     const liveTitle = typeof live?.title === 'string' && live.title.trim() !== ''
       ? live.title.trim()
       : typeof live?.displayTitle === 'string' && live.displayTitle.trim() !== ''
         ? live.displayTitle.trim()
         : undefined
     const text = liveTitle ?? target.fallbackTitle ?? target.sessionId
-    const status: 'running' | 'done' = live?.running === true ? 'running' : 'done'
+    const status: 'running' | 'done' = !isMissing && !isArchived && live?.running === true ? 'running' : 'done'
     const updatedAt = typeof live?.updatedAt === 'number' && Number.isFinite(live.updatedAt) && live.updatedAt > 0
       ? live.updatedAt
       : null
@@ -408,7 +442,7 @@ function buildPanelActivityItems(
       status,
       text,
       time: updatedAt,
-      ...(typeof openSession === 'function'
+      ...(navigable
         ? { action: { kind: 'goto' as const, onClick: () => openSession(target.sessionId) } }
         : {}),
       contextMenu: { kind: 'session' as const, value: { sessionId: target.sessionId, displayTitle: text } },
@@ -425,6 +459,7 @@ function sameActivityItems(left: readonly PanelActivityItem[], right: readonly P
     const b = right[i]
     if (a === undefined || b === undefined) return false
     if (a.id !== b.id || a.status !== b.status || a.text !== b.text || a.time !== b.time) return false
+    if ((a.action !== undefined) !== (b.action !== undefined)) return false
     if (a.details?.description?.[0] !== b.details?.description?.[0]) return false
   }
   return true
@@ -484,9 +519,14 @@ export function registerClientExtensions(ctx: ClientContext, host: ExtensionHost
     locale?: { subscribe?(listener: () => void): () => void; getSnapshot?(): { readonly revision?: number } }
   }
 
-  // 1. Inline target-session chip in sent user bubbles.
+  // 1. Inline target-session chip in sent user bubbles + DSH 0.4+ custom draft reference chip icon.
   ctx.inject(['slots', 'uiConversation'], (scope) => {
     const typed = scope as typeof anyCtx
+    typed.slots?.inject('conversation.input.reference.icon', () => typed.slots?.register({
+      name: 'conversation.input.reference.icon',
+      key: TARGET_USER_TEXT_ID,
+      inject: () => ({ icon: host.icon }),
+    }, DraftTargetReferenceIcon))
     if (typeof typed.uiConversation?.userText?.register !== 'function') return
     typed.effect?.(
       () => typed.uiConversation?.userText?.register(targetSessionUserTextRule),
@@ -640,10 +680,11 @@ export function registerClientExtensions(ctx: ClientContext, host: ExtensionHost
         let cached: readonly PanelActivityItem[] = []
         const compute = (): readonly PanelActivityItem[] => {
           const navigation = typed.get('uiWorkspace') as { openSession?: (id: SessionId) => void } | undefined
+          const workspaces = typed.get('workspaces') as { list?: ClientWorkspaceList } | undefined
           const openSession = typeof navigation?.openSession === 'function'
             ? (id: SessionId) => navigation.openSession?.(id)
             : undefined
-          const next = buildPanelActivityItems(chat.getSnapshot(), typed.sessions?.list, openSession, host.t)
+          const next = buildPanelActivityItems(chat.getSnapshot(), typed.sessions?.list, workspaces?.list, openSession, host.t)
           if (!sameActivityItems(cached, next)) cached = next
           return cached
         }
@@ -653,6 +694,10 @@ export function registerClientExtensions(ctx: ClientContext, host: ExtensionHost
             const offs: Array<() => void> = [chat.subscribe(listener)]
             if (typeof typed.sessions?.list?.subscribe === 'function') {
               offs.push(typed.sessions.list.subscribe(listener))
+            }
+            const workspaces = typed.get('workspaces') as { list?: ClientWorkspaceList } | undefined
+            if (typeof workspaces?.list?.subscribe === 'function') {
+              offs.push(workspaces.list.subscribe(listener))
             }
             const locale = typed.get('locale') as { subscribe?(listener: () => void): () => void } | undefined
             if (typeof locale?.subscribe === 'function') {

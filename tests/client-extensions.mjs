@@ -54,6 +54,7 @@ let focusCount = 0
 let registeredCommand
 
 const listListeners = new Set()
+const workspaceListeners = new Set()
 const chatListeners = new Set()
 const localeListeners = new Set()
 
@@ -73,7 +74,7 @@ let sessionsSnapshot = {
   },
 }
 
-const workspacesSnapshot = {
+let workspacesSnapshot = {
   phase: 'ready',
   archivedSessionIds: ['archived-peer'],
   items: [
@@ -120,7 +121,10 @@ const sessionsService = {
 }
 
 const workspacesService = {
-  list: { getSnapshot: () => workspacesSnapshot, subscribe: () => () => {} },
+  list: {
+    getSnapshot: () => workspacesSnapshot,
+    subscribe: listener => { workspaceListeners.add(listener); return () => workspaceListeners.delete(listener) },
+  },
 }
 
 const localeService = {
@@ -220,6 +224,18 @@ assert.equal(rule.match(text, secondHit.end), undefined)
 
 const chipSlot = slots.get('conversation.user.text.node:session-tool-target')
 assert.ok(chipSlot, 'inline user-text chip renderer registered')
+const draftIconSlot = slots.get('conversation.input.reference.icon:session-tool-target')
+assert.ok(draftIconSlot, 'DSH 0.4+ custom draft reference icon slot registered')
+const draftIconEl = draftIconSlot.component({
+  reference: 'peer-same',
+  size: 14,
+  className: 'composer-ref-icon',
+  ...draftIconSlot.spec.inject('main'),
+})
+assert.equal(draftIconEl.type, 'svg')
+assert.equal(draftIconEl.props.width, 14)
+assert.equal(draftIconEl.props.height, 14)
+assert.equal(draftIconEl.props.className, 'composer-ref-icon')
 const chipInjected = chipSlot.spec.inject('main')
 const interactiveChip = chipSlot.component({
   node: firstHit,
@@ -326,8 +342,10 @@ assert.equal(activity.title(), '跨会话交接')
 const observed = activity.observe('main')
 const unsubPanel = observed.subscribe(() => {})
 assert.equal(localeListeners.size, 1, 'panel activity subscribes to optional locale when available')
+assert.equal(workspaceListeners.size, 1, 'panel activity subscribes to optional workspaces when available')
 unsubPanel()
 assert.equal(localeListeners.size, 0)
+assert.equal(workspaceListeners.size, 0)
 const firstPanelItems = observed.getSnapshot()
 assert.equal(firstPanelItems.length, 2)
 // Latest handoff first: seq 8 (peer-other, forked) then seq 5 (peer-same, 2 messages, running).
@@ -355,6 +373,38 @@ sessionsSnapshot = {
 const updatedPanelItems = observed.getSnapshot()
 assert.notStrictEqual(updatedPanelItems, firstPanelItems)
 assert.equal(updatedPanelItems[1].status, 'done')
+
+// Archiving or permanently deleting a handed-off target removes its goto navigation action.
+workspacesSnapshot = {
+  ...workspacesSnapshot,
+  archivedSessionIds: ['archived-peer', 'peer-other'],
+}
+const archivedPanelItems = observed.getSnapshot()
+assert.notStrictEqual(archivedPanelItems, updatedPanelItems)
+assert.equal(archivedPanelItems[0].action, undefined, 'archived Session drops goto action')
+assert.ok(archivedPanelItems[1].action, 'active Session keeps goto action')
+
+const { 'peer-same': _deletedPeer, ...remainingById } = sessionsSnapshot.byId
+sessionsSnapshot = {
+  ...sessionsSnapshot,
+  ids: sessionsSnapshot.ids.filter(id => id !== 'peer-same'),
+  byId: remainingById,
+}
+const deletedPanelItems = observed.getSnapshot()
+assert.notStrictEqual(deletedPanelItems, archivedPanelItems)
+assert.equal(deletedPanelItems[1].action, undefined, 'permanently deleted Session drops goto action')
+assert.equal(deletedPanelItems[1].status, 'done')
+
+// Package manifest lists both DSH 0.3 and DSH 0.4 command/input-trigger packages in dsh.client.inject.
+const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+for (const dep of [
+  '@deepseek-ai/dsh-client-commands',
+  '@deepseek-ai/dsh-client-ui-commands',
+  '@deepseek-ai/dsh-client-input-trigger',
+  '@deepseek-ai/dsh-client-ui-input-trigger',
+]) {
+  assert.ok(manifest.dsh.client.inject.includes(dep), `dsh.client.inject includes ${dep}`)
+}
 
 // 6. Forked-session turn-tail card uses forked copy.
 const turnTailSlot = slots.get('conversation.chat.turnTail:session-tools-handoff-receipts')

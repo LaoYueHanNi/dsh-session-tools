@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict'
+import { mkdtempSync, mkdirSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
@@ -216,6 +219,115 @@ try {
     assert.deepEqual(requests.map(request => request.requestId), [unchecked.requestId, unchecked.requestId])
   } finally {
     unsubscribe()
+  }
+
+  // DSH 0.4.0-alpha.2+ environment-backed Workspaces (no `workspace.path`),
+  // shared-directory multi-workspace disambiguation, multi-directory resources, and `origin: 'rewind'`.
+  const v04Root = mkdtempSync(join(tmpdir(), 'dsh-st-v04-')).replaceAll('\\', '/')
+  try {
+    const sharedDir = `${v04Root}/shared-repo`
+    const extraDir = `${v04Root}/extra-docs`
+    mkdirSync(sharedDir, { recursive: true })
+    mkdirSync(extraDir, { recursive: true })
+
+    const v04Environments = new Map([
+      ['env-1', { id: 'env-1', resources: [{ kind: 'dir', path: sharedDir }] }],
+      ['env-2', { id: 'env-2', resources: [{ kind: 'dir', path: sharedDir }, { kind: 'dir', path: extraDir }] }],
+    ])
+    const v04Workspaces = [
+      { id: 'ws-shared-1', title: '共享主工作区', defaultEnvironmentId: 'env-1', sessionIds: ['v04-s1'] },
+      { id: 'ws-shared-2', title: '共享重构工作区', defaultEnvironmentId: 'env-2', sessionIds: ['v04-s2', 'v04-rewind'] },
+    ]
+    const v04Records = [
+      { header: { id: 'v04-s1', createdAt: 10, cwd: sharedDir } },
+      { header: { id: 'v04-s2', createdAt: 20, cwd: sharedDir } },
+      { header: { id: 'v04-rewind', createdAt: 30, cwd: sharedDir, origin: 'rewind', parentSession: 'v04-s2' } },
+      { header: { id: 'v04-unowned', createdAt: 40, cwd: sharedDir } },
+    ]
+    const v04CreateCalls = []
+    const v04RegistryCreateCalls = []
+    const v04PromptCalls = []
+    const v04Tools = new Map()
+    apply({
+      ...gate,
+      tools: { register: tool => v04Tools.set(tool.name, tool) },
+      sessions: { list: () => [], flush: async () => true },
+      sessionQuery: { listSessions: async () => v04Records },
+      agents: { get: () => undefined, list: () => [] },
+      get: name => name === 'workspaceRegistry'
+        ? {
+          archivedSessionIds: [],
+          environments: {
+            mainDirectory: id => {
+              const env = v04Environments.get(id)
+              if (env === undefined) throw new Error(`unknown env ${id}`)
+              return env.resources[0].path
+            },
+            get: id => v04Environments.get(id),
+          },
+          list: () => v04Workspaces,
+          create: async cwd => {
+            v04RegistryCreateCalls.push(cwd)
+            return { id: 'ws-shared-1' }
+          },
+        }
+        : undefined,
+      sessionController: {
+        create: async req => {
+          v04CreateCalls.push(req)
+          return { sessionId: `v04-new-${v04CreateCalls.length}` }
+        },
+        prompt: async req => {
+          v04PromptCalls.push(req)
+          return { accepted: true }
+        },
+      },
+    }, gate.config)
+
+    // `session_list` filters by additional environment directory and preserves exact `sessionIds`
+    // membership without misattributing an unowned shared-directory Session.
+    const v04All = await v04Tools.get('session_list').execute({}, exec)
+    const rowById = new Map(v04All.sessions.map(row => [row.sessionId, row]))
+    assert.equal(rowById.get('v04-s1').workspaceId, 'ws-shared-1')
+    assert.equal(rowById.get('v04-s2').workspaceId, 'ws-shared-2')
+    assert.equal(rowById.get('v04-rewind').workspaceId, 'ws-shared-2')
+    assert.equal(rowById.get('v04-rewind').delegated, undefined, 'rewind Sessions stay ordinary addressable Sessions')
+    assert.equal(rowById.get('v04-unowned').workspaceId, undefined, 'shared-directory path does not guess a Workspace')
+
+    const byExtraDir = await v04Tools.get('session_list').execute({ workspace: 'extra-docs' }, exec)
+    assert.deepEqual(
+      byExtraDir.sessions.map(row => row.sessionId).sort(),
+      ['v04-rewind', 'v04-s2'],
+      'workspace filter matches additional directories in the environment',
+    )
+
+    // `session_send` delivers normally to `origin: 'rewind'` Sessions.
+    const rewindSent = await v04Tools.get('session_send').execute(
+      { target: 'v04-rewind', message: '回退分支继续' },
+      { ...exec, callId: 'call-rewind-send' },
+    )
+    assert.equal(rewindSent.accepted, true)
+    assert.equal(v04PromptCalls.at(-1).sessionId, 'v04-rewind')
+
+    // `session_create` matching the second shared-directory Workspace by title or extra directory
+    // passes its exact `workspaceId` directly without calling `registry.create(cwd)`.
+    const createdSecond = await v04Tools.get('session_create').execute(
+      { cwd: '共享重构工作区', message: '进入第二个共享工作区' },
+      { ...exec, callId: 'call-v04-ws2' },
+    )
+    assert.equal(createdSecond.cwd, sharedDir)
+    assert.deepEqual(v04CreateCalls.at(-1), { workspaceId: 'ws-shared-2' })
+    assert.equal(v04RegistryCreateCalls.length, 0)
+
+    const createdViaExtra = await v04Tools.get('session_create').execute(
+      { cwd: 'extra-docs', message: '通过附加目录定位工作区' },
+      { ...exec, callId: 'call-v04-extra' },
+    )
+    assert.equal(createdViaExtra.cwd, sharedDir)
+    assert.deepEqual(v04CreateCalls.at(-1), { workspaceId: 'ws-shared-2' })
+    assert.equal(v04RegistryCreateCalls.length, 0)
+  } finally {
+    rmSync(v04Root, { recursive: true, force: true })
   }
 } finally {
   await query.dispose()
