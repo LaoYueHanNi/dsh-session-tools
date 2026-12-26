@@ -739,16 +739,16 @@ export function apply(ctx: Scope, config?: SyncedConfig): void {
     typed.effect?.(() => typed.inputTriggers?.registerSource(chipSource), 'session-tools-client: target chip source')
   })
 
-  const buildPopupSpec = () => ({
+  const buildPopupSpec = (scope: Scope) => ({
     searchLabels: () => ({
       placeholder: t('search.placeholder'),
       empty: t('search.empty'),
       noResults: t('search.noResults'),
     }),
     options: (session: { readonly sessionId: string }, signal: AbortSignal) =>
-      sessionOptions(ctx, session.sessionId, signal),
+      sessionOptions(scope, session.sessionId, signal),
     onSelect: (option: PickerOption, session: { readonly sessionId: string }) => {
-      fillComposer(ctx, session.sessionId, option)
+      fillComposer(scope, session.sessionId, option)
     },
   })
 
@@ -769,18 +769,18 @@ export function apply(ctx: Scope, config?: SyncedConfig): void {
       available: (session: { readonly sessionId: string }) => available(session.sessionId),
       ui: {
         kind: 'popupSelect',
-        ...buildPopupSpec(),
+        ...buildPopupSpec(typed),
       },
     }), 'session-tools-client: /session-msg picker')
   })
 
   registerClientExtensions(ctx, {
     namespace: NS,
-    t,
+    t: (key, arg) => t(key, arg),
     icon: SessionToolIcon,
     chipTitles,
     isAvailable: available,
     fillComposer: (sessionId, option) => fillComposer(ctx, sessionId, option),
-    buildPopupSpec,
+    buildPopupSpec: scope => buildPopupSpec(scope as Scope),
   })
 }

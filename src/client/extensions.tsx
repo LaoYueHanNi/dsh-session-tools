@@ -105,7 +105,7 @@ export interface ExtensionHost {
   readonly chipTitles: ReadonlyMap<string, string>
   readonly isAvailable: (sessionId: string) => boolean
   readonly fillComposer: (sessionId: string, option: ClientPickerOption) => boolean
-  readonly buildPopupSpec: () => {
+  readonly buildPopupSpec: (scope: ClientContext) => {
     searchLabels(): { readonly placeholder: string; readonly empty: string; readonly noResults: string }
     options(session: { readonly sessionId: string }, signal: AbortSignal): Promise<readonly ClientPickerOption[]>
     onSelect(option: ClientPickerOption, session: { readonly sessionId: string }): void
@@ -524,18 +524,23 @@ export function registerClientExtensions(ctx: ClientContext, host: ExtensionHost
       id: 'session-tools.message',
       target: 'session',
       order: 280,
-      observe: () => [
-        ...(typed.sessions?.list !== undefined ? [typed.sessions.list] : []),
-        ...(typed.workspaces?.list !== undefined ? [typed.workspaces.list] : []),
-        ...(typed.locale !== undefined ? [typed.locale] : []),
-      ],
+      observe: () => {
+        const workspaces = typed.get('workspaces') as { list?: ClientWorkspaceList } | undefined
+        const locale = typed.get('locale') as { subscribe?(listener: () => void): () => void; getSnapshot?(): { readonly revision?: number } } | undefined
+        return [
+          ...(typed.sessions?.list !== undefined ? [typed.sessions.list] : []),
+          ...(workspaces?.list !== undefined ? [workspaces.list] : []),
+          ...(locale !== undefined ? [locale] : []),
+        ]
+      },
       resolve: (target) => {
         const currentId = activeMainSessionId(typed.sessions?.list)
         if (currentId === undefined || currentId === target.sessionId) return []
         if (!host.isAvailable(currentId)) return []
         const targetRow = typed.sessions?.list?.getSnapshot()?.byId?.[target.sessionId]
         if (targetRow?.origin === 'subagent' || targetRow?.origin === 'side' || targetRow?.blank === true) return []
-        const archived = typed.workspaces?.list?.getSnapshot()?.archivedSessionIds
+        const workspaces = typed.get('workspaces') as { list?: ClientWorkspaceList } | undefined
+        const archived = workspaces?.list?.getSnapshot()?.archivedSessionIds
         if (Array.isArray(archived) && archived.includes(target.sessionId)) return []
         const label = target.displayTitle.trim() !== ''
           ? target.displayTitle.trim()
@@ -554,7 +559,7 @@ export function registerClientExtensions(ctx: ClientContext, host: ExtensionHost
   })
 
   // 3. Selection-bar forward action: quote selected text and open the Session picker.
-  ctx.inject(['slots', 'sessions', 'conversation'], (scope) => {
+  ctx.inject(['slots', 'sessions', 'conversation', 'workspaces'], (scope) => {
     const typed = scope as typeof anyCtx
     const eligible = (sessionId: string): boolean => {
       if (!host.isAvailable(sessionId)) return false
@@ -595,7 +600,7 @@ export function registerClientExtensions(ctx: ClientContext, host: ExtensionHost
       try {
         const popup = typed.commandUi?.popupFor?.(sessionScope)
         if (typeof popup?.open === 'function') {
-          popup.open('session-msg', host.buildPopupSpec(), { sessionId }, { via: 'enter', token: '' })
+          popup.open('session-msg', host.buildPopupSpec(scope), { sessionId }, { via: 'enter', token: '' })
         } else {
           input.focus?.()
         }
@@ -649,8 +654,9 @@ export function registerClientExtensions(ctx: ClientContext, host: ExtensionHost
             if (typeof typed.sessions?.list?.subscribe === 'function') {
               offs.push(typed.sessions.list.subscribe(listener))
             }
-            if (typeof typed.locale?.subscribe === 'function') {
-              offs.push(typed.locale.subscribe(listener))
+            const locale = typed.get('locale') as { subscribe?(listener: () => void): () => void } | undefined
+            if (typeof locale?.subscribe === 'function') {
+              offs.push(locale.subscribe(listener))
             }
             return () => {
               for (const off of offs) off()

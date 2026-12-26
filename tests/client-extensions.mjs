@@ -10,6 +10,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { runInNewContext } from 'node:vm'
+import { Context } from '@deepseek-ai/cordis'
 import React from 'react'
 import * as jsxRuntime from 'react/jsx-runtime'
 
@@ -54,6 +55,7 @@ let registeredCommand
 
 const listListeners = new Set()
 const chatListeners = new Set()
+const localeListeners = new Set()
 
 let sessionsSnapshot = {
   phase: 'ready',
@@ -109,62 +111,82 @@ const fakeInput = {
   focus: () => { focusCount++ },
 }
 
-const ctx = {
-  inject: (_deps, activate) => activate(ctx),
-  effect: activate => activate(),
-  locale: {
-    register: (_ns, messages) => { dictionaries = messages },
-    bind: () => key => dictionaries.zh[key],
-    subscribe: () => () => {},
-    getSnapshot: () => ({ revision: 1 }),
+const sessionsService = {
+  list: {
+    getSnapshot: () => sessionsSnapshot,
+    subscribe: listener => { listListeners.add(listener); return () => listListeners.delete(listener) },
   },
-  slots: {
-    inject: (_name, activate) => activate(),
-    register: (spec, component) => {
-      slots.set(`${spec.name}:${spec.key ?? spec.id ?? 'default'}`, { spec, component })
-    },
-  },
-  uiConversation: {
-    userText: { register: rule => { userTextRules.push(rule); return () => {} } },
-    binding: () => ({
-      target: () => ({
-        getSnapshot: () => chatSnapshot,
-        subscribe: listener => { chatListeners.add(listener); return () => chatListeners.delete(listener) },
-      }),
-    }),
-  },
-  sessions: {
-    list: {
-      getSnapshot: () => sessionsSnapshot,
-      subscribe: listener => { listListeners.add(listener); return () => listListeners.delete(listener) },
-    },
-    scope: sessionId => ({ sessionId }),
-  },
-  workspaces: {
-    list: { getSnapshot: () => workspacesSnapshot, subscribe: () => () => {} },
-  },
-  conversation: {
-    input: { for: () => fakeInput },
-  },
-  commandUi: {
-    register: spec => { registeredCommand = spec },
-    popupFor: scope => ({
-      open: (command, spec, context, segment) => {
-        openedPopups.push({ scope, command, spec, context, segment })
-      },
-    }),
-  },
-  inputTriggers: { registerSource: () => {} },
-  contextMenus: {
-    register: contribution => { contextMenus.push(contribution); return () => {} },
-  },
-  sessionPanelActivities: {
-    register: activity => { panelActivities.push(activity); return () => {} },
-  },
-  get: key => key === 'uiWorkspace' ? { openSession: id => openedSessions.push(id) } : undefined,
+  scope: sessionId => ({ sessionId }),
 }
 
-client.apply(ctx)
+const workspacesService = {
+  list: { getSnapshot: () => workspacesSnapshot, subscribe: () => () => {} },
+}
+
+const localeService = {
+  register: (_ns, messages) => { dictionaries = messages },
+  bind: () => key => dictionaries.zh[key],
+  subscribe: listener => { localeListeners.add(listener); return () => localeListeners.delete(listener) },
+  getSnapshot: () => ({ revision: 1 }),
+}
+
+// Mount through a real Cordis Context so any undeclared service access throws
+// `cannot get property "<name>" without inject` just like in the live Web app.
+const root = new Context()
+root.provide('slots', {
+  inject: (_name, activate) => activate(),
+  register: (spec, component) => {
+    slots.set(`${spec.name}:${spec.key ?? spec.id ?? 'default'}`, { spec, component })
+  },
+})
+root.provide('uiConversation', {
+  userText: { register: rule => { userTextRules.push(rule); return () => {} } },
+  binding: () => ({
+    target: () => ({
+      getSnapshot: () => chatSnapshot,
+      subscribe: listener => { chatListeners.add(listener); return () => chatListeners.delete(listener) },
+    }),
+  }),
+})
+root.provide('uiWorkspace', { openSession: id => openedSessions.push(id) })
+root.provide('sessions', sessionsService)
+root.provide('workspaces', workspacesService)
+root.provide('conversation', { input: { for: () => fakeInput } })
+root.provide('remote', {})
+root.provide('commandUi', {
+  register: spec => { registeredCommand = spec },
+  popupFor: scope => ({
+    open: (command, spec, context, segment) => {
+      openedPopups.push({ scope, command, spec, context, segment })
+    },
+  }),
+})
+root.provide('inputTriggers', { registerSource: () => {} })
+root.provide('contextMenus', {
+  register: contribution => { contextMenus.push(contribution); return () => {} },
+})
+root.provide('sessionPanelActivities', {
+  register: activity => { panelActivities.push(activity); return () => {} },
+})
+
+root.plugin(client)
+await tick()
+
+// Before `locale` is provided, optional extensions must not throw `without inject`
+// and must fall back cleanly to English copy.
+assert.equal(contextMenus.length, 1)
+assert.equal(contextMenus[0].observe({ sessionId: 'peer-other', displayTitle: '其他工作区会话' }).length, 2)
+assert.equal(panelActivities.length, 1)
+assert.equal(panelActivities[0].title(), 'Session handoffs')
+const preLocaleUnsub = panelActivities[0].observe('main').subscribe(() => {})
+assert.equal(localeListeners.size, 0)
+preLocaleUnsub()
+
+// Late `locale` injection must update `host.t` dynamically and wire optional observers.
+root.provide('locale', localeService)
+await tick()
+assert.equal(panelActivities[0].title(), '跨会话交接')
+assert.equal(contextMenus[0].observe({ sessionId: 'peer-other', displayTitle: '其他工作区会话' }).length, 3)
 
 // 1. `/session-msg` groups by Workspace (current first) and badges running Sessions.
 assert.ok(registeredCommand)
@@ -293,6 +315,8 @@ assert.equal(dismissed, 1)
 assert.equal(openedPopups.length, 1)
 assert.equal(openedPopups[0].command, 'session-msg')
 assert.equal(openedPopups[0].context.sessionId, 'main')
+const forwardedPickerRows = await openedPopups[0].spec.options({ sessionId: 'main' }, new AbortController().signal)
+assert.deepEqual(plain(forwardedPickerRows.map(row => row.id)), ['peer-same', 'peer-other', 'peer-free', 'chat-main'])
 
 // 5. Session panel activity tracker aggregates outbound handoffs and reflects live status.
 assert.equal(panelActivities.length, 1)
@@ -300,6 +324,10 @@ const activity = panelActivities[0]
 assert.equal(activity.id, 'session-handoffs')
 assert.equal(activity.title(), '跨会话交接')
 const observed = activity.observe('main')
+const unsubPanel = observed.subscribe(() => {})
+assert.equal(localeListeners.size, 1, 'panel activity subscribes to optional locale when available')
+unsubPanel()
+assert.equal(localeListeners.size, 0)
 const firstPanelItems = observed.getSnapshot()
 assert.equal(firstPanelItems.length, 2)
 // Latest handoff first: seq 8 (peer-other, forked) then seq 5 (peer-same, 2 messages, running).

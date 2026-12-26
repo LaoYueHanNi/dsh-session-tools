@@ -43,5 +43,5 @@ Status: implemented
 
 ## Consequences
 
-- **所得**：修复 SSH 远程执行环境下工具被拒的兼容性问题，补齐 `chat` 内置预设与低格式冷缓存标题；模型获得最新活跃排序、运行态、工作区筛选与上下文分叉能力；Web 端消除气泡纯文本 Chip 的历史限制，新增工作区分组/运行角标、侧边栏右键菜单、划词转发与 Session 面板交接追踪；全套能力通过 7 组自动化测试验证（含真实 `0.3.0-rc.5` 宿主契约测试与 `lib/client.js` VM 沙箱测试）。
+- **所得**：修复 SSH 远程执行环境下工具被拒的兼容性问题，补齐 `chat` 内置预设与低格式冷缓存标题；模型获得最新活跃排序、运行态、工作区筛选与上下文分叉能力；Web 端消除气泡纯文本 Chip 的历史限制，新增工作区分组/运行角标、侧边栏右键菜单、划词转发与 Session 面板交接追踪；客户端所有可选服务访问均严格遵守 Cordis `inject` 边界（弹窗选项与划词转发经注入 `workspaces` 的 `scope` 驱动，右键菜单与面板活动通过 `scope.get(...)` 读取可选的 `workspaces`/`locale`），全套能力通过自动化测试验证（含真实 `0.3.0-rc.5` 宿主契约测试与基于真实 `@deepseek-ai/cordis` `Context` 的 `lib/client.js` VM 沙箱测试）。
 - **代价**：客户端代码拆出 [src/client/extensions.tsx](../../../src/client/extensions.tsx)，`lib/client.js` gzip 体积由约 10.3 kB 增至约 15.4 kB；`session_create` 的参数组合校验与测试面有所增加；依赖 `0.3.0` 可选前端接口（`uiConversation.userText`、`commandUi.popupFor`、`retainedBy.mainView`、`sessionPanelActivities`）以结构化类型消费，上游若在 `0.4.0+` 更改签名需随升级同步更新。
