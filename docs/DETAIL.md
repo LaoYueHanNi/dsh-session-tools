@@ -10,7 +10,7 @@ No more copy-pasting between Sessions: say what needs to be passed on and the mo
   - Type `/` and pick "Session message" to browse Sessions grouped by Workspace (with running Sessions badged); picking one inserts a chip into the composer, and what you type next is an **instruction for the model** (say, "sync the API change over"), never forwarded verbatim.
   - Right-click any Session in the sidebar and pick "Message this Session" to insert its chip straight into your active composer.
   - Highlight text in any message and click "Send to Session" in the selection bar to quote the excerpt and open the Session picker right away.
-  - Sent messages render the target marker as a clickable Session chip, and the right-hand Session panel lists every outbound handoff from the current Session along with live running status.
+  - Sent messages render the target marker as a clickable Session chip; the right-hand Session panel tracks outbound handoffs, and the right Sidebar's **Session messages** tab (opened via `+` on the right Sidebar or the command palette) lists everything this Session sent and received with All / Sent / Received filters, live peer status, previews, and one-click navigation — strictly from this Session's own history without reading other Sessions.
 
 ## How messages travel
 
