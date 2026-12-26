@@ -8,17 +8,15 @@ Status: implemented
 
 ## Decision
 
-包名 `@laoyuehanni/dsh-session-tools`，首个发布版本 `0.1.0`。
-
-仓库当前处于**私有开发阶段**：`package.json` 带 `"private": true`，让 `npm publish` 直接失败，`publish.yml` 即使在私有仓库里被 tag 触发也无法真的发出去。`private` 只阻断发布，`npm pack`、冒烟测试、`dsh plugin add` 的本地安装都不受影响。准备首次发布时（先转公开、再发布）移除该字段并 bump 版本。
+包名 `@laoyuehanni/dsh-session-tools`，首个发布版本 `0.1.0`（已公开发布，`package.json` 不带 `private: true`）。
 
 发布走两条路径，二者产物一致：
 
-- 手动先跑通：`npm publish --access public`，由 `prepublishOnly` 串起 `typecheck → build:all → test`，任一步失败即拒绝发布。
-- 自动化：推送 `v*` 或纯数字 tag 触发 `.github/workflows/publish.yml`。工作流先校验 tag 与 `package.json` 版本严格相等，再用 `pnpm install --frozen-lockfile` 重装、升级 npm CLI 到 11.5.1+，最后 `npm publish --provenance --access public`；版本号含 `-` 时自动加 `--tag next`。
-- 认证使用 npm Trusted Publishing（OIDC）：工作流声明 `id-token: write`，`NODE_AUTH_TOKEN` 显式置空，不存任何静态令牌。
+- 手动先跑通：`npm publish --access public`，由 `prepublishOnly` 串起 `typecheck → check:decisions → build:all → test`，任一步失败即拒绝发布。
+- 自动化：推送 `v*` 或纯数字 tag 触发 `.github/workflows/publish.yml`。工作流先校验 tag 与 `package.json` 版本严格相等且提交位于 `origin/main` 分支上，再用 `pnpm install --frozen-lockfile` 重装、升级 npm CLI 到 11.5.1+，执行 `npm publish --provenance --access public`（`*-alpha.*` 自动挂 `--tag alpha`，其余含 `-` 的预发布版自动挂 `--tag next`）；npm 发布成功后通过 `scripts/release-notes.mjs` 从根目录 `CHANGELOG.md` 提取对应版本段落（含完整变更对比链接）自动创建或更新 GitHub Release（缺失时自动降级 `--generate-notes`，预发布自动标记 `--prerelease`）。
+- 认证使用 npm Trusted Publishing（OIDC）：工作流声明 `id-token: write` 与 `contents: write`（用于创建/更新 GitHub Release），`NODE_AUTH_TOKEN` 显式置空，不存任何静态令牌。
 
-`files` 白名单只收 `lib`、`locale`、`docs/DETAIL.md`、`cordis.patch.yml`、`icon.svg`、两份 README，实测产物 19 个文件、44.8 kB。`lib/` 不入库，由 `prepublishOnly` 现场构建。
+`files` 白名单收 `lib`、`locale`、`docs/DETAIL.md`、`docs/DETAIL.zh.md`、`cordis.patch.yml`、`icon.svg`、`CHANGELOG.md` 与两份 README。`lib/` 不入库，由 `prepublishOnly` 现场构建。
 
 ## Alternatives considered
 
@@ -29,5 +27,5 @@ Status: implemented
 
 ## Consequences
 
-- 代价：发版流程变重——打 tag 前必须先把 `package.json` 版本改到与 tag 一致，否则工作流直接失败；`prepublishOnly` 让每次发布都要完整跑一遍类型检查、决策校验、构建与测试，慢但安全；`pnpm-lock.yaml` 必须入库，`--frozen-lockfile` 才能在 CI 成立；私有阶段多一道工序，转公开时得记得移除 `private` 并 bump 版本。
-- 换来：可审计的 provenance 记录、无需保管发布令牌、rc 与稳定版通过 dist-tag 天然分流、以及一条失败即阻断的发布闸门；私有阶段则保证任何一次手滑的 `npm publish` 或误推 tag 都不会把包和 `lib/client.js.map` 里的源码发出去。
+- 代价：发版流程更严谨——打 tag 前须确保提交在 `main` 分支上、`package.json` 版本与 tag 一致、且已在 `CHANGELOG.md` 补全对应版本段落；`prepublishOnly` 每次发布都会完整执行类型检查、决策校验、构建与测试；`pnpm-lock.yaml` 必须入库以保证 CI `--frozen-lockfile` 成立。
+- 换来：可审计的 provenance 记录、无需保管发布令牌、`alpha` / `next` / 稳定版自动分流、一条失败即阻断的发布闸门，以及从 `CHANGELOG.md` 一键同步 GitHub Release 的零手工发版体验。

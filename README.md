@@ -178,7 +178,7 @@ pnpm test                 # Verify the built Host and Client entries in lib/
 
 `lib/` is build output and never committed; `prepublishOnly` runs typecheck, decision-record validation, build, and tests before every publish.
 
-Non-trivial changes carry a decision record under [`docs/decisions/`](./docs/decisions) — see its [README](./docs/decisions/README.md) for the format and lifecycle rules, [`docs/DETAIL.md`](./docs/DETAIL.md) / [`docs/DETAIL.zh.md`](./docs/DETAIL.zh.md) for the plugin detail page text, and [`docs/releases/`](./docs/releases) for per-version notes.
+Non-trivial changes carry a decision record under [`docs/decisions/`](./docs/decisions) — see its [README](./docs/decisions/README.md) for the format and lifecycle rules, [`docs/DETAIL.md`](./docs/DETAIL.md) / [`docs/DETAIL.zh.md`](./docs/DETAIL.zh.md) for the plugin detail page text, [`CHANGELOG.md`](./CHANGELOG.md) for the Keep-a-Changelog release history (synced automatically to GitHub Releases on tag push), and [`docs/releases/`](./docs/releases) for detailed per-version notes.
 
 ## License
 

@@ -190,7 +190,7 @@ pnpm test                 # 验证 lib/ 的 Host 和 Client 产物
 
 `lib/` 是构建产物，不入库；`prepublishOnly` 在每次发布前跑类型检查、决策记录校验、构建和测试。
 
-非平凡变更必须在 [`docs/decisions/`](./docs/decisions) 留一条决策记录——格式与生命周期规则见它的 [README](./docs/decisions/README.md)，插件详情页文案见 [`docs/DETAIL.zh.md`](./docs/DETAIL.zh.md) / [`docs/DETAIL.md`](./docs/DETAIL.md)，逐版本说明见 [`docs/releases/`](./docs/releases)。
+非平凡变更必须在 [`docs/decisions/`](./docs/decisions) 留一条决策记录——格式与生命周期规则见它的 [README](./docs/decisions/README.md)，插件详情页文案见 [`docs/DETAIL.zh.md`](./docs/DETAIL.zh.md) / [`docs/DETAIL.md`](./docs/DETAIL.md)，统一更新日志见 [`CHANGELOG.md`](./CHANGELOG.md)（推送 tag 时自动同步为 GitHub Release），逐版本详述见 [`docs/releases/`](./docs/releases)。
 
 ## 许可
 
