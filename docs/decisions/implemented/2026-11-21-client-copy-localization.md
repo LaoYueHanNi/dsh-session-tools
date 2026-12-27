@@ -10,7 +10,7 @@ Client 半的可见文案全部是硬编码中文：`/` 菜单行名「会话消
 
 ## Decision
 
-浏览器侧的可见文案全部改走宿主的 Client locale 服务（`@deepseek-ai/dsh-client-locale` 提供，dshmarket 同款用法）：`apply` 里以 `ctx.inject(['locale'])` 注册本包词条（命名空间 `session-tools-client`，en/zh 双词典），并把模块级翻译函数 `t(key, arg?)` 重绑到 `ctx.locale.bind`；服务缺席的宿主回落英文词典。`dsh.client.inject` 增加 `@deepseek-ai/dsh-client-locale`。
+浏览器侧的可见文案全部改走宿主的 Client locale 服务（`@deepseek-ai/dsh-client-locale` 提供，dshmarket 同款用法）：`apply` 里以 `ctx.inject(['locale'])` 注册本包词条（命名空间 `session-tools-client`，en/zh 双词典），并在当前激活作用域内维护局部 `translate` 绑定（替代模块级可变全局变量），cleanup 时**显式调用 `unregister()`** 释放命名空间；服务缺席的宿主回落英文词典。`dsh.client.inject` 增加 `@deepseek-ai/dsh-client-locale`。若外部异常导致命名空间残留、`register()` 抛错，捕获告警后仍继续 `bind(NS)`，防止热重载或重连后文案永久退化为英文。同时暴露 `onLocaleReady` 通知，供晚于 `sidebarRightTabs` / `betterSidebar` 到达的异步 `locale` 启动流程触发一次右侧栏刷新。
 
 词条覆盖九个键：行名、命令描述、搜索三态、未命名标题、目标标记模板、徽标前缀、通知前缀、刚刚。命令的 `label` / `description` / `searchLabels` 本就是函数形式，每次求值都取当前语言，语言切换无需重新挂载。
 

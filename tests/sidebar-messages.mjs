@@ -723,4 +723,95 @@ assert.match(entry, /--dsw-alias-state-success-primary/)
 assert.match(entry, /--dsw-alias-state-warn-primary/)
 assert.match(entry, /--dsw-alias-interactive-bg-hover/)
 
+// ---------------------------------------------------------------------------
+// 8. Locale HMR / reload lifecycle: unregister() must actually run on dispose
+//    so a subsequent activation never throws duplicate-locale and never gets
+//    stuck on the English fallback.
+// ---------------------------------------------------------------------------
+{
+  const localeNamespaces = new Map()
+  let activeLang = 'zh'
+  const strictLocaleService = {
+    register(ns, dicts) {
+      let existing = localeNamespaces.get(ns)
+      if (!existing) {
+        existing = new Map()
+        localeNamespaces.set(ns, existing)
+      }
+      for (const lang of Object.keys(dicts)) {
+        if (existing.has(lang)) {
+          throw new Error(`locale namespace "${ns}" already has locale "${lang}"`)
+        }
+      }
+      for (const [lang, entries] of Object.entries(dicts)) existing.set(lang, entries)
+      return () => {
+        for (const lang of Object.keys(dicts)) existing.delete(lang)
+      }
+    },
+    bind(ns) {
+      return (key, params) => {
+        const template = localeNamespaces.get(ns)?.get(activeLang)?.[key]
+          ?? localeNamespaces.get(ns)?.get('en')?.[key]
+          ?? key
+        if (!params) return template
+        return template.replace(/\{(\w+)\}/g, (token, name) => (name in params ? String(params[name]) : token))
+      }
+    },
+    subscribe: () => () => {},
+    getSnapshot: () => ({ locale: activeLang }),
+  }
+
+  const reloadRoot = new Context()
+  const reloadTabs = []
+  reloadRoot.provide('locale', strictLocaleService)
+  reloadRoot.provide('slots', {
+    inject: (_name, activate) => activate(),
+    register: () => () => {},
+  })
+  reloadRoot.provide('uiConversation', {
+    binding: () => ({ target: () => strictChatStore }),
+  })
+  reloadRoot.provide('sessions', {
+    list: strictSessionsStore,
+    scope: sessionId => ({ sessionId }),
+  })
+  reloadRoot.provide('workspaces', { list: strictWorkspacesStore })
+  reloadRoot.provide('conversation', { input: { for: () => ({ setDraft: () => {} }) } })
+  reloadRoot.provide('remote', {})
+  reloadRoot.provide('commandUi', { register: () => () => {} })
+  reloadRoot.provide('inputTriggers', { registerSource: () => () => {} })
+  reloadRoot.provide('sidebarRightTabs', {
+    register: def => {
+      reloadTabs.push(def)
+      return () => {
+        const idx = reloadTabs.indexOf(def)
+        if (idx >= 0) reloadTabs.splice(idx, 1)
+      }
+    },
+  })
+
+  const firstFork = reloadRoot.plugin(client)
+  await tick()
+  assert.equal(reloadTabs.length, 1)
+  assert.equal(reloadTabs[0].title('sidebar://session-messages'), '会话消息')
+
+  // Simulate client plugin reload (HMR / config reload): dispose then re-apply
+  await firstFork.dispose()
+  assert.equal(localeNamespaces.get('session-tools-client').size, 0, 'dispose must call locale unregister()')
+  assert.equal(reloadTabs.length, 0)
+
+  const secondFork = reloadRoot.plugin(client)
+  await tick()
+  assert.equal(reloadTabs.length, 1)
+  assert.equal(reloadTabs[0].title('sidebar://session-messages'), '会话消息', 'reloaded activation must stay localized')
+  assert.equal(reloadTabs[0].guide[0].title(), '会话消息')
+
+  activeLang = 'en'
+  assert.equal(reloadTabs[0].guide[0].title(), 'Session messages')
+  activeLang = 'zh'
+  assert.equal(reloadTabs[0].guide[0].title(), '会话消息')
+
+  await secondFork.dispose()
+}
+
 console.log('sidebar messages: all assertions passed')

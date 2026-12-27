@@ -51,7 +51,7 @@ interface InputTriggersService {
 
 interface LocaleService {
   register(namespace: string, dictionaries: Record<string, Record<string, string>>): unknown
-  bind(namespace: string): (key: string) => string
+  bind(namespace: string): (key: string, params?: Record<string, unknown>) => string
 }
 
 interface SessionSummaryLike {
@@ -322,23 +322,31 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
 /** Placeholder every template string carries; replaced with its one argument. */
 const SLOT = '{}'
 
-/**
- * Resolve one copy key in the active locale, falling back to English, then the key.
- * Replaced by the locale service's bound translator once it registers, so a
- * language switch is picked up by the next render or call without re-mounting.
- * @param key - dot path into {@link STRINGS}.
- * @param arg - optional value for the `{}` slot.
- * @returns the localized string.
- */
-let t = (key: string, arg?: string): string => {
-  const en = (STRINGS.en as Record<string, string>)[key]
-  if (en === undefined) return key
-  return arg === undefined ? en : en.split(SLOT).join(arg)
-}
+/** Translator accepting either a single `{}` positional arg or `{name}` named params. */
+type ClientTranslate = (key: string, arg?: string | Record<string, string>) => string
 
-/** Replace `{}` with the argument in a translated template. */
+/** Replace `{}` with the positional argument in a translated template. */
 function fill(template: string, arg: string): string {
   return template.split(SLOT).join(arg)
+}
+
+/** Replace `{name}` named placeholders in a translated template. */
+function fillParams(template: string, params: Record<string, string>): string {
+  return template.replace(/\{(\w+)\}/gu, (token, name: string) => (name in params ? params[name]! : token))
+}
+
+/** Format a template string with optional positional or named interpolation. */
+function formatTemplate(template: string, arg?: string | Record<string, string>): string {
+  if (arg === undefined) return template
+  if (typeof arg === 'string') return fill(template, arg)
+  return fillParams(template, arg)
+}
+
+/** English fallback translator used when no host `locale` service is active. */
+function fallbackTranslate(key: string, arg?: string | Record<string, string>): string {
+  const en = (STRINGS.en as Record<string, string>)[key]
+  if (en === undefined) return key
+  return formatTemplate(en, arg)
 }
 
 /** Titles captured when a chip is inserted, read back by the chip serializer. */
@@ -361,32 +369,35 @@ interface PickerOption {
  * bracket marker below is only context for the model, so no session content
  * is ever read.
  * @param ref - target Session id.
+ * @param t - active activation's translator.
  * @returns the marker text placed in the submitted prompt.
  */
-function renderTargetMarker(ref: string): string {
+function renderTargetMarker(ref: string, t: ClientTranslate): string {
   return `[${t('marker.wrap', ref)}]`
 }
 
 /**
- * Trigger source that exists only to own the chip's serializer. It returns no
- * candidates and never picks: the picker itself is the `/` command row.
+ * Create the trigger source that owns the chip's serializer for one activation.
+ * It returns no candidates and never picks: the picker itself is the `/` command row.
  */
-const chipSource = {
-  trigger: '/',
-  name: CHIP_SOURCE,
-  showGroupTitle: false,
-  async candidates(): Promise<never[]> {
-    return []
-  },
-  onPick(): undefined {
-    return undefined
-  },
-  codec: {
-    clipboardText: (ref: string): string => `@${chipTitles.get(ref) ?? ref}`,
-    async serialize(ref: string): Promise<string> {
-      return renderTargetMarker(ref)
+function createChipSource(t: ClientTranslate) {
+  return {
+    trigger: '/',
+    name: CHIP_SOURCE,
+    showGroupTitle: false,
+    async candidates(): Promise<never[]> {
+      return []
     },
-  },
+    onPick(): undefined {
+      return undefined
+    },
+    codec: {
+      clipboardText: (ref: string): string => `@${chipTitles.get(ref) ?? ref}`,
+      async serialize(ref: string): Promise<string> {
+        return renderTargetMarker(ref, t)
+      },
+    },
+  }
 }
 
 /**
@@ -481,7 +492,7 @@ function lastSegment(path: unknown): string {
  * @param timestamp - Unix epoch milliseconds.
  * @returns `刚刚`, `3m`, `2h`, `5d`, or a yyyy-mm-dd date; empty when unknown.
  */
-function relativeTime(timestamp: unknown): string {
+function relativeTime(timestamp: unknown, t: ClientTranslate): string {
   if (typeof timestamp !== 'number' || !Number.isFinite(timestamp) || timestamp <= 0) return ''
   const elapsed = Date.now() - timestamp
   if (elapsed < 60_000) return t('time.now')
@@ -504,9 +515,10 @@ function relativeTime(timestamp: unknown): string {
  * @param ctx - client root context.
  * @param sessionId - asking Session.
  * @param signal - popup cancellation.
+ * @param t - active activation's translator.
  * @returns sendable picker options, current Workspace first when grouped.
  */
-async function sessionOptions(ctx: Scope, sessionId: string, signal: AbortSignal): Promise<PickerOption[]> {
+async function sessionOptions(ctx: Scope, sessionId: string, signal: AbortSignal, t: ClientTranslate): Promise<PickerOption[]> {
   signal.throwIfAborted()
   const snapshot = ctx.sessions?.list?.getSnapshot()
   const workspace = ctx.workspaces?.list?.getSnapshot()
@@ -534,7 +546,7 @@ async function sessionOptions(ctx: Scope, sessionId: string, signal: AbortSignal
     const title = typeof row.title === 'string' && row.title.trim() !== ''
       ? row.title : typeof row.displayTitle === 'string' && row.displayTitle !== '' ? row.displayTitle : t('untitled')
     const label = title.length <= MAX_ROW_TITLE ? title : `${title.slice(0, MAX_ROW_TITLE)}…`
-    const detail = [title, id, lastSegment(row.cwd), relativeTime(row.updatedAt)]
+    const detail = [title, id, lastSegment(row.cwd), relativeTime(row.updatedAt, t)]
       .filter(part => part !== '').join(' · ')
     const badge = row.running === true ? t('badge.running') : undefined
     const ownerWs = workspaceBySession.get(id)
@@ -576,9 +588,10 @@ async function sessionOptions(ctx: Scope, sessionId: string, signal: AbortSignal
  * so a refused chip is diagnosable without opening devtools.
  * @param input - resolved input facade, when one was reached.
  * @param reason - short machine-readable reason.
+ * @param t - active activation's translator.
  * @param detail - optional error or value behind the reason.
  */
-function reportFillFailure(input: ComposerInput | undefined, reason: string, detail?: unknown): void {
+function reportFillFailure(input: ComposerInput | undefined, reason: string, t: ClientTranslate, detail?: unknown): void {
   console.warn('[session-tools]', reason, detail)
   try {
     input?.notify?.('error', fill(t('notice.prefix'), reason))
@@ -598,19 +611,20 @@ function reportFillFailure(input: ComposerInput | undefined, reason: string, det
  * @param ctx - client root context.
  * @param sessionId - asking Session.
  * @param option - chosen target: id plus display label.
+ * @param t - active activation's translator.
  * @returns whether the composer accepted the marker.
  */
-function fillComposer(ctx: Scope, sessionId: string, option: PickerOption): boolean {
+function fillComposer(ctx: Scope, sessionId: string, option: PickerOption, t: ClientTranslate): boolean {
   let input: ComposerInput
   try {
     const scope = ctx.sessions.scope(sessionId)
     if (scope === undefined) {
-      reportFillFailure(undefined, 'no session scope')
+      reportFillFailure(undefined, 'no session scope', t)
       return false
     }
     input = ctx.conversation.input.for(scope)
   } catch (error) {
-    reportFillFailure(undefined, 'no input facade', error)
+    reportFillFailure(undefined, 'no input facade', t, error)
     return false
   }
 
@@ -646,13 +660,13 @@ function fillComposer(ctx: Scope, sessionId: string, option: PickerOption): bool
       }
       inserted = input.insertReference?.(chip, span) === true
     } catch (error) {
-      reportFillFailure(input, 'insertReference threw', error)
+      reportFillFailure(input, 'insertReference threw', t, error)
     }
     if (!inserted) {
       try {
         inserted = input.addReferences?.([chip]) === true
       } catch (error) {
-        reportFillFailure(input, 'addReferences threw', error)
+        reportFillFailure(input, 'addReferences threw', t, error)
       }
     }
 
@@ -661,14 +675,15 @@ function fillComposer(ctx: Scope, sessionId: string, option: PickerOption): bool
         const existing = typeof state.draft === 'string' ? state.draft : ''
         // Drop the bare trigger character the picker was opened from.
         const kept = existing.replace(/^\/\s*/u, '')
-        const marker = renderTargetMarker(option.id)
+        const marker = renderTargetMarker(option.id, t)
         input.setDraft(kept.trim() === '' ? `${marker} ` : `${kept.trimEnd()} ${marker} `)
         reportFillFailure(
           input,
           `chip refused (insertRef=${typeof input.insertReference}, addRefs=${typeof input.addReferences}, phase=${String(state.phase)}, used text marker)`,
+          t,
         )
       } catch (error) {
-        reportFillFailure(input, 'marker fallback threw', error)
+        reportFillFailure(input, 'marker fallback threw', t, error)
       }
     }
     input.focus?.()
@@ -763,31 +778,53 @@ function createPresetGate(ctx: Scope, config: SyncedConfig | undefined): (sessio
  */
 export function apply(ctx: Scope, config?: SyncedConfig): void {
   const available = createPresetGate(ctx, config)
+  let boundTranslate: ((key: string, params?: Record<string, unknown>) => string) | undefined
+  const localeReadyListeners = new Set<() => void>()
+  const translate: ClientTranslate = (key, arg) => {
+    if (boundTranslate === undefined) return fallbackTranslate(key, arg)
+    if (typeof arg === 'object' && arg !== null) {
+      return fillParams(boundTranslate(key, arg), arg)
+    }
+    const template = boundTranslate(key)
+    return arg === undefined ? template : fill(template, arg)
+  }
+  const onLocaleReady = (listener: () => void): (() => void) => {
+    localeReadyListeners.add(listener)
+    return () => { localeReadyListeners.delete(listener) }
+  }
+
   registerHandoffCards(ctx, NS)
-  // Register this bundle's copy under its own namespace and rebind the module
-  // translator, so every visible string follows the interface language. The
-  // bound function resolves on each call, so a language switch is picked up
-  // without re-mounting anything; hosts without the service keep English.
+  // Register this bundle's copy under its own namespace and bind an activation-local
+  // translator, so every visible string follows the interface language and HMR/reload
+  // cleanly releases the namespace instead of throwing duplicate-locale errors.
   ctx.inject(['locale'], (scope) => {
     const typed = scope as Scope
     typed.effect?.(() => {
-      const unregister = typed.locale?.register(
-        NS,
-        STRINGS as unknown as Record<string, Record<string, string>>,
-      )
+      let unregister: unknown
+      try {
+        unregister = typed.locale?.register(
+          NS,
+          STRINGS as unknown as Record<string, Record<string, string>>,
+        )
+      } catch (error) {
+        // Keep binding if the host namespace is already populated, so copy never locks in English.
+        console.warn('[session-tools] locale register skipped:', error)
+      }
       const bound = typed.locale?.bind(NS)
       if (typeof bound === 'function') {
-        const fallback = t
-        t = (key, arg) => {
-          const template = bound(key)
-          return arg === undefined ? template : fill(template, arg)
-        }
-        return () => {
-          t = fallback
-          return unregister
+        boundTranslate = bound
+        for (const listener of [...localeReadyListeners]) listener()
+      }
+      return () => {
+        if (boundTranslate === bound) boundTranslate = undefined
+        if (typeof unregister === 'function') {
+          try {
+            ;(unregister as () => void)()
+          } catch {
+            // Ignore teardown errors on an already-disposed locale service.
+          }
         }
       }
-      return unregister
     }, 'session-tools-client: locale dictionaries')
   })
 
@@ -805,6 +842,7 @@ export function apply(ctx: Scope, config?: SyncedConfig): void {
 
   // The chip's serializer has to be routable by source name; registering a
   // candidate-less source is the supported way to own one.
+  const chipSource = createChipSource(translate)
   ctx.inject(['inputTriggers'], (scope) => {
     const typed = scope as Scope
     typed.effect?.(() => typed.inputTriggers?.registerSource(chipSource), 'session-tools-client: target chip source')
@@ -812,14 +850,14 @@ export function apply(ctx: Scope, config?: SyncedConfig): void {
 
   const buildPopupSpec = (scope: Scope) => ({
     searchLabels: () => ({
-      placeholder: t('search.placeholder'),
-      empty: t('search.empty'),
-      noResults: t('search.noResults'),
+      placeholder: translate('search.placeholder'),
+      empty: translate('search.empty'),
+      noResults: translate('search.noResults'),
     }),
     options: (session: { readonly sessionId: string }, signal: AbortSignal) =>
-      sessionOptions(scope, session.sessionId, signal),
+      sessionOptions(scope, session.sessionId, signal, translate),
     onSelect: (option: PickerOption, session: { readonly sessionId: string }) => {
-      fillComposer(scope, session.sessionId, option)
+      fillComposer(scope, session.sessionId, option, translate)
     },
   })
 
@@ -834,8 +872,8 @@ export function apply(ctx: Scope, config?: SyncedConfig): void {
     // session_send.
     typed.effect?.(() => typed.commandUi?.register({
       name: 'session-msg',
-      label: () => t('command.label'),
-      description: () => t('command.description'),
+      label: () => translate('command.label'),
+      description: () => translate('command.description'),
       icon: SessionToolIcon,
       available: (session: { readonly sessionId: string }) => available(session.sessionId),
       ui: {
@@ -847,17 +885,19 @@ export function apply(ctx: Scope, config?: SyncedConfig): void {
 
   registerClientExtensions(ctx, {
     namespace: NS,
-    t: (key, arg) => t(key, arg),
+    t: (key, arg) => translate(key, arg),
     icon: SessionToolIcon,
     chipTitles,
     isAvailable: available,
-    fillComposer: (sessionId, option) => fillComposer(ctx, sessionId, option),
+    fillComposer: (sessionId, option) => fillComposer(ctx, sessionId, option, translate),
     buildPopupSpec: scope => buildPopupSpec(scope as Scope),
   })
 
   registerSessionMessagesTab(ctx, {
     namespace: NS,
-    t: (key, arg) => t(key, arg),
+    t: translate,
     isAvailable: available,
+    isLocaleReady: () => boundTranslate !== undefined,
+    onLocaleReady,
   })
 }

@@ -67,8 +67,10 @@ export interface SessionMessageItem {
 /** Shared client runtime helpers passed from `src/client/index.ts`. */
 export interface SidebarMessagesHost {
   readonly namespace: 'session-tools-client'
-  readonly t: (key: string, arg?: string) => string
+  readonly t: (key: string, arg?: string | Record<string, string>) => string
   readonly isAvailable: (sessionId: string) => boolean
+  readonly isLocaleReady?: () => boolean
+  readonly onLocaleReady?: (listener: () => void) => () => void
 }
 
 /** Narrow live chat subscription matching `uiConversation.binding(id).target('chat')`. */
