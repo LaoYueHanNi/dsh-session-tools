@@ -158,7 +158,7 @@ dsh plugin --profile web remove @laoyuehanni/dsh-session-tools
 <details>
 <summary>展开详情：核心实现要点</summary>
 
-- **标题**：来自会话投影（`sessionProjections`，冷会话用可选的 `sessionProjectionCache`），不折叠日志，避免列表调用变慢。
+- **标题**：来自会话投影（`sessionProjections`，冷会话走 `getProjectionsFromCache`），不折叠日志，避免列表调用变慢。
 - **归档 / 子代理判断**：读取 `workspaceRegistry.archivedSessionIds` 与会话头的 `origin`。
 - **新建会话**：先把 `cwd` 解析成真实存在的目录（使用文件系统 `stat`）。参数不是目录时，按名字与 `workspaceRegistry.list()` 的标题/路径、以及可见会话的 `cwd` 匹配——分隔符、大小写与前后空格/下划线/连字符都归一化。随后把目录注册成 Workspace（`workspaceRegistry.create`），再用 `workspaceId` 建会话。省略 `cwd` 时继承调用方会话的目录；标题在 Agent 已加载时通过 `sessionTitle.rename` 设置，失败不视为错误。首消息走与 `session_send` 相同的交接路径；`provider` / `model` / `reasoningEffort` 与 `agentPreset` 均在创建前完成校验与解析，避免产生无效会话。
 - **读取会话**：`sessionQuery.readSurface(id)` 返回目标会话当前模型面，插件从中只投影 `user/message` 与 `assistant/message` 的 `text` 块——推理、图片、文件、工具调用与工具结果都不进结果。单条正文上限 4000 字，超出截断加省略号。

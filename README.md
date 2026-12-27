@@ -146,7 +146,7 @@ The only runtime dependency is the peer `@deepseek-ai/schemastery` (`>=3.20.0 <4
 <details>
 <summary>Details: key implementation notes</summary>
 
-- **Titles** come from Session projections (`sessionProjections`, with the optional `sessionProjectionCache` for cold rows) — no log folding, so listing stays cheap.
+- **Titles** come from Session projections (`sessionProjections`, including `getProjectionsFromCache` for cold rows) — no log folding, so listing stays cheap.
 - **Archived / delegated** state comes from `workspaceRegistry.archivedSessionIds` and the Session header's `origin`.
 - **Creating a Session** resolves `cwd` to an existing directory first (using filesystem `stat`). When the argument is not a directory, it is matched by name against `workspaceRegistry.list()` titles/paths and the listed Sessions' `cwd` values — separators, case, and padding punctuation are normalized. The directory is then registered as a Workspace (`workspaceRegistry.create`) and the Session is created from that `workspaceId`. An omitted `cwd` inherits the calling Session's directory; a title is applied through `sessionTitle.rename` on a best-effort basis. The first message travels the same handoff path as `session_send`; optional `provider`/`model`/`reasoningEffort` and `agentPreset` routes validate and resolve before creation.
 - **Reading a Session** uses `sessionQuery.readSurface(id)` and projects only `text` blocks of `user/message` and `assistant/message` rows. Reasoning, images, files, tool calls, and tool results never enter the result; each message body is capped at 4000 characters.

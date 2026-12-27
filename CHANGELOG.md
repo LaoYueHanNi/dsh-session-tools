@@ -4,6 +4,21 @@
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-27
+
+### 新增功能
+
+- **草稿引用自定义图标**：注册 `conversation.input.reference.icon` 扩展，为输入框中的目标会话引用提供专属图标以区分普通只读引用。
+- **发布与双版本矩阵基础设施**：补齐根目录 `CHANGELOG.md`、零依赖 `release-notes` 提取脚本、自动同步 GitHub Release 流水线与 DSH `0.3.0-rc.1 + 0.4.0-rc.1` 双版本 CI 矩阵。
+
+### 宿主兼容与问题修复
+
+- **全面适配 DSH `0.4.0-rc.1`（兼容 `0.3.x` 与 `0.4.x` 双版本）**：
+  - 优先读取 `defaultEnvironmentId` 环境主目录与附加目录并回退 `workspace.path`，共享目录多工作区场景下直传 `workspaceId` 并以 `sessionIds` 为权威归属；支持 `origin: 'rewind'` 会话正常投递。
+  - `dsh.client.inject` 双列新旧命令与输入触发服务包（`@deepseek-ai/dsh-client-commands` / `@deepseek-ai/dsh-client-input-trigger` 及其旧包名）；Session 面板交接追踪补齐已归档与永久删除目标的跳转守卫。
+- **修复 `0.4.0-rc.1` 下入站交接折叠卡片 CSS 失效**：适配 `conversation.chat.user.content` 拆入 `data-slot-factory` 嵌套结构，修复折叠态未隐藏原始蓝色用户气泡与展开态未铺满扁平化的问题，并补充双版本 CSS 选择器回归测试。
+- **废弃 DSH `0.2.x` 运行时支持（最低宿主提升至 `>= 0.3.0-rc.1`）**：清理 `0.2.x` 旧模型目录与投影缓存回退路径，保留历史会话 `source.kind === 'session-handoff'` 解析兼容；仍在使用 DSH `0.2.x` 的用户请停留在 `0.1.3`。
+
 ## [0.1.3] - 2026-12-26
 
 面向 DSH `0.3.0-rc.5` 的能力增强与交互体验升级版本。所有 0.3+ 前端扩展均通过可选注入挂载，在旧版宿主上保持平滑降级。
@@ -62,7 +77,8 @@ DSH `0.3.0-rc.1` 兼容版本，同时保持对 `0.2.2-rc.5` 的向下兼容。
 - **`/` 菜单「会话消息」**：支持在输入框光标处插入会话 chip 并在提交时序列化为目标标记，全界面文案支持中英文切换。
 - **工程化与发布基础设施**：完成 TypeScript 迁移与 `tsdown` 客户端打包、建立 `docs/decisions/` 决策记录与校验脚本，并配置 GitHub Actions + npm Trusted Publishing（OIDC）自动发布流程。
 
-[Unreleased]: https://github.com/LaoYueHanNi/dsh-session-tools/compare/v0.1.3...HEAD
+[Unreleased]: https://github.com/LaoYueHanNi/dsh-session-tools/compare/v0.1.4...HEAD
+[0.1.4]: https://github.com/LaoYueHanNi/dsh-session-tools/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/LaoYueHanNi/dsh-session-tools/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/LaoYueHanNi/dsh-session-tools/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/LaoYueHanNi/dsh-session-tools/compare/v0.1.0...v0.1.1
