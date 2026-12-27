@@ -108,7 +108,7 @@ try {
   assert.match(failure.failure, /No live Agent/)
   assert.equal(promptCalls, 0)
 
-  // Legacy 0.2.x fallback: still works when `modelController` is absent and `sessionController.modelCatalog` exists.
+  // When `modelController` is unavailable, `session_models` fails loudly instead of falling back to 0.2.x APIs.
   apply({
     ...gate,
     tools: { register: tool => tools.set(tool.name, tool) },
@@ -123,8 +123,10 @@ try {
       }),
     },
   }, gate.config)
-  const legacyModels = await tools.get('session_models').execute({}, exec)
-  assert.equal(legacyModels.default.provider, 'legacy')
+  await assert.rejects(
+    tools.get('session_models').execute({}, exec),
+    /modelController\.catalog\(\) is unavailable/,
+  )
 
   // DSH 0.3+ projections: `getProjections` (live), `getProjectionsFromCache` (cold +
   // `{ acceptLowerFormatVersion: true }` fallback), `getListMetadata` / `sessionListMetadata`

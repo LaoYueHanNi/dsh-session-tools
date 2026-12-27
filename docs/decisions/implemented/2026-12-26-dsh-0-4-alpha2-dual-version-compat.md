@@ -15,7 +15,10 @@ DSH `0.4.0-alpha.2`（含 `0.4.0-alpha.1` 变更）引入了三处直接影响�
 
 ## Decision
 
-在保持 `devDependencies` 锁定 `0.3.0-rc.5` 与 `engines.dsh: ">=0.2.2-rc.5"` 不变的前提下，落地一轮无破坏性的双版本兼容适配：
+> [!NOTE]
+> 本决策中保持 `devDependencies` 锁定 `0.3.0-rc.5`、`engines.dsh: ">=0.2.2-rc.5"` 以及“等待 `0.4.0` 稳定期再升级基线”的部分，已于 2026-12-27 由 [DR: 升级至 DSH 0.4.0-rc.1 基线、废弃 0.2.x 并修复入站折叠卡片 DOM 样式](./2026-12-27-dsh-0-4-rc1-baseline-and-incoming-card-css.md) 取代。工作区环境双版本兼容、`dsh.client.inject` 双列包名、删除/归档守卫及草稿引用自定义图标继续生效。
+
+在落地一轮无破坏性的 `0.3.x + 0.4.x` 双版本兼容适配时，保留核心兼容与客户端扩展：
 
 1. **Host 工作区环境双版本适配（[src/index.ts](../../../src/index.ts)）**：
    - 新增 `workspaceMainDirectory(registry, workspace)` 与 `workspaceDirectories(registry, workspace)`：优先读取 `registry.environments.mainDirectory(workspace.defaultEnvironmentId)` 与 `environments.get(id).resources` 中的全部 `{ kind: 'dir', path }`，缺失时回退到 `0.2.x`/`0.3.x` 的 `workspace.path`。
@@ -39,5 +42,5 @@ DSH `0.4.0-alpha.2`（含 `0.4.0-alpha.1` 变更）引入了三处直接影响�
 
 ## Consequences
 
-- 代价：[src/index.ts](../../../src/index.ts) 需在 `0.3.x` 退场前同时维护 `environments` 与 `workspace.path` 两套读取路径；`devDependencies` 仍停留在 `0.3.0-rc.5`，对 `0.4.0` 新增接口的编译期约束依赖结构化类型与单测夹具，尚未在真实 `0.4.0-alpha.2` 浏览器实例中端到端回归。
+- 代价：[src/index.ts](../../../src/index.ts) 需在 `0.3.x` 退场前同时维护 `environments` 与 `workspace.path` 两套读取路径。
 - 换来：在零破坏性、零新增运行时依赖的前提下提前消除 `0.4.0` 下工作区目录解析断裂、客户端拆包顺序与永久删除死链问题，并同步带来输入框目标 Chip 自定义图标与 `0.3.x` 下已归档目标的面板体验修复。

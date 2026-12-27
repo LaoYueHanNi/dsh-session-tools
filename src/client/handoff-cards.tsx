@@ -63,11 +63,14 @@ const incomingStyle = `
   [data-session-incoming] > summary::-webkit-details-marker { display: none; }
   [data-session-incoming][open] [data-session-chevron] { transform: rotate(180deg); }
   [data-slot]:has(> [data-session-incoming]:not([open])) ~ :has(> [data-message-bubble]),
+  [data-slot]:has(> [data-session-incoming]:not([open])) ~ [data-slot-factory] > :has(> [data-message-bubble]),
+  [data-slot]:has(> [data-session-incoming]:not([open])) ~ [data-slot-factory] > [data-message-bubble],
   [data-slot]:has(> [data-session-incoming]) ~ [data-clock] { display: none; }
-  [data-slot]:has(> [data-session-incoming][open]) ~ :has(> [data-message-bubble]) {
+  [data-slot]:has(> [data-session-incoming][open]) ~ :has(> [data-message-bubble]),
+  [data-slot]:has(> [data-session-incoming][open]) ~ [data-slot-factory] > :has(> [data-message-bubble]) {
     width: 100%; max-width: none; align-items: stretch;
   }
-  [data-slot]:has(> [data-session-incoming]) ~ * > [data-message-bubble] {
+  [data-slot]:has(> [data-session-incoming]) ~ * [data-message-bubble] {
     background: transparent; border: 0; padding: 8px 16px;
   }
 `

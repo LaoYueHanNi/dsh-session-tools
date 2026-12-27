@@ -136,7 +136,39 @@ const ctx = {
   get(service) {
     if (service === 'sessionProjections') {
       return {
-        snapshot: session => ({ values: { title: titles[session.id] } }),
+        getProjections: session => ({ values: { title: titles[session.id] } }),
+      }
+    }
+    if (service === 'modelController') {
+      return {
+        catalog: async () => ({
+          default: { provider: 'remote-magpie/deepseek', model: 'deepseek-v5', reasoningEffort: 'medium' },
+          routableProviders: ['remote-magpie/deepseek', 'remote-magpie/zhipu', 'alibaba/qwen'],
+          groups: [
+            { id: 'remote-magpie/deepseek', name: 'DeepSeek', models: [{ id: 'deepseek-v5', name: 'DeepSeek V5', reasoning: { efforts: [{ id: 'medium' }] } }] },
+            {
+              id: 'remote-magpie/zhipu',
+              name: 'Zhipu',
+              models: [
+                {
+                  id: 'glm-5.3',
+                  name: 'GLM 5.3',
+                  reasoning: { efforts: [{ id: 'high' }, { id: 'medium' }, { id: 'low' }], defaultEffort: 'medium' },
+                },
+                { id: 'glm-5.3-flash', name: 'GLM 5.3 Flash' },
+              ],
+            },
+            {
+              id: 'alibaba/qwen',
+              name: 'Qwen',
+              models: [
+                { id: 'qwen-dsv4.1', name: 'Qwen DSV 4.1', reasoning: { efforts: [{ id: 'high' }, { id: 'low' }] } },
+                { id: 'remote-magpie/qwen-token-plan/qwen4-max', name: 'Qwen4 Max (routed)' },
+              ],
+            },
+          ],
+          failures: [],
+        }),
       }
     }
     if (service === 'workspaceRegistry') {
@@ -196,34 +228,6 @@ const ctx = {
         return { sessionId: `session-fork-${forked.length}` }
       }
     },
-    modelCatalog: async () => ({
-      default: { provider: 'remote-magpie/deepseek', model: 'deepseek-v5', reasoningEffort: 'medium' },
-      routableProviders: ['remote-magpie/deepseek', 'remote-magpie/zhipu', 'alibaba/qwen'],
-      groups: [
-        { id: 'remote-magpie/deepseek', name: 'DeepSeek', models: [{ id: 'deepseek-v5', name: 'DeepSeek V5', reasoning: { efforts: [{ id: 'medium' }] } }] },
-        {
-          id: 'remote-magpie/zhipu',
-          name: 'Zhipu',
-          models: [
-            {
-              id: 'glm-5.3',
-              name: 'GLM 5.3',
-              reasoning: { efforts: [{ id: 'high' }, { id: 'medium' }, { id: 'low' }], defaultEffort: 'medium' },
-            },
-            { id: 'glm-5.3-flash', name: 'GLM 5.3 Flash' },
-          ],
-        },
-        {
-          id: 'alibaba/qwen',
-          name: 'Qwen',
-          models: [
-            { id: 'qwen-dsv4.1', name: 'Qwen DSV 4.1', reasoning: { efforts: [{ id: 'high' }, { id: 'low' }] } },
-            { id: 'remote-magpie/qwen-token-plan/qwen4-max', name: 'Qwen4 Max (routed)' },
-          ],
-        },
-      ],
-      failures: [],
-    }),
   },
 }
 

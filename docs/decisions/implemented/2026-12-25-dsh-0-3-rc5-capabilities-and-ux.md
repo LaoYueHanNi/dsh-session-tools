@@ -20,7 +20,10 @@ Status: implemented
 
 ## Decision
 
-1. **升级 `devDependencies` 至 DSH `0.3.0-rc.5`（Cordis 4.2.1、Schemastery 3.20.1）并保持 `engines.dsh: ">=0.2.2-rc.5"` 与零多余运行时依赖**：所有新增前端服务通过可选 `ctx.inject(...)` 与运行时能力探测挂载，旧宿主与精简 profile 静默跳过，不阻塞插件激活。
+> [!NOTE]
+> 本决策第 1 条中“保留 `engines.dsh: ">=0.2.2-rc.5"` 及 `0.2.x` 回退”以及 `devDependencies` 锁定 `0.3.0-rc.5` 的部分，已于 2026-12-27 由 [DR: 升级至 DSH 0.4.0-rc.1 基线、废弃 0.2.x 并修复入站折叠卡片 DOM 样式](./2026-12-27-dsh-0-4-rc1-baseline-and-incoming-card-css.md) 取代。其余 Host 能力与客户端扩展继续生效。
+
+1. **升级 `devDependencies` 至 DSH `0.3.0-rc.5`（历史阶段；当前基线为 `0.4.0-rc.1`，`engines.dsh: ">=0.3.0-rc.1"`）**：所有新增前端服务通过可选 `ctx.inject(...)` 与运行时能力探测挂载，精简 profile 或未提供对应扩展的宿主静默跳过，不阻塞插件激活。
 2. **Host 侧四项修复与增强（[src/index.ts](../../../src/index.ts)）**：
    - 六个工具全部显式声明 `host: 'independent'`。
    - `BUILT_IN_PRESET_COPY` 补齐 `chat`（`聊天模式` / `Chat mode` 及官方中文描述）。

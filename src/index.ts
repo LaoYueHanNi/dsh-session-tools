@@ -243,7 +243,7 @@ interface WorkspaceEnvironmentsLike {
   get?(id: string): EnvironmentLike | undefined
 }
 
-/** One durable Workspace across DSH 0.2/0.3 (`path`) and DSH 0.4+ (`defaultEnvironmentId`). */
+/** One durable Workspace across DSH 0.3 (`path`) and DSH 0.4+ (`defaultEnvironmentId`). */
 interface WorkspaceLike {
   readonly id?: string
   readonly path?: string
@@ -275,7 +275,7 @@ interface ModelCatalogEffortLike {
   readonly id: string
 }
 
-/** One catalog model entry across DSH 0.2 (`sessionController.modelCatalog`) and 0.3 (`modelController.catalog`). */
+/** One catalog model entry returned by `ctx.modelController.catalog()`. */
 interface ModelCatalogEntryLike {
   readonly id: string
   readonly name?: string
@@ -291,7 +291,7 @@ interface ModelCatalogGroupLike {
   readonly models: readonly ModelCatalogEntryLike[]
 }
 
-/** Minimal Host model catalog returned by `ctx.modelController.catalog()` (0.3+) or `ctx.sessionController.modelCatalog()` (0.2.x). */
+/** Minimal Host model catalog returned by `ctx.modelController.catalog()` (DSH 0.3+). */
 interface ModelCatalogLike {
   readonly default: {
     readonly provider: string
@@ -304,11 +304,6 @@ interface ModelCatalogLike {
 /** Minimal 0.3+ `ctx.modelController` service shape. */
 interface ModelControllerLike {
   catalog(): Promise<ModelCatalogLike>
-}
-
-/** Legacy 0.2.x `ctx.sessionController.modelCatalog` fallback shape. */
-interface LegacyModelCatalogHost {
-  modelCatalog?: () => Promise<ModelCatalogLike>
 }
 
 /** One declared Agent preset, reduced to the display facts this plugin reads. */
@@ -350,7 +345,7 @@ interface ResolvedCreateTarget {
   readonly workspaceId?: string
 }
 
-/** Projection reader used to answer display metadata (supports 0.3 `getProjections`/`getProjectionsFromCache` and 0.2 `snapshot`). */
+/** Projection reader used to answer display metadata (`getProjections` / `getProjectionsFromCache`). */
 interface ProjectionsLike {
   getProjections?(session: unknown, keys: readonly string[]): { readonly values?: ProjectionValues; readonly error?: unknown } | undefined
   getProjectionsFromCache?(
@@ -358,12 +353,6 @@ interface ProjectionsLike {
     keys: readonly string[],
     options?: { readonly acceptLowerFormatVersion?: boolean },
   ): { readonly values?: ProjectionValues; readonly error?: unknown } | undefined
-  snapshot?(session: unknown, keys: readonly string[]): { readonly values?: ProjectionValues } | undefined
-}
-
-/** Legacy 0.2 durable projection cache reader for cold Sessions. */
-interface ProjectionCacheLike {
-  cachedSnapshot?(header: unknown, keys: readonly string[]): { readonly values?: ProjectionValues } | undefined
 }
 
 /** The projection keys a Session listing is answered from. */
@@ -1337,8 +1326,7 @@ function requestedModelRoute(input: { provider?: unknown, model?: unknown, reaso
  * @returns the route to record, with the effort completed when known.
  */
 /**
- * Read the Host model catalog across DSH 0.3+ (`ctx.modelController.catalog()`)
- * and 0.2.x (`ctx.sessionController.modelCatalog()`).
+ * Read the Host model catalog via `ctx.modelController.catalog()` (DSH 0.3+).
  * @param ctx - Host context.
  * @returns the live model catalog snapshot.
  */
@@ -1347,11 +1335,7 @@ async function readModelCatalog(ctx: Context): Promise<ModelCatalogLike> {
   if (typeof controller?.catalog === 'function') {
     return await controller.catalog()
   }
-  const legacy = ctx.sessionController as unknown as LegacyModelCatalogHost | undefined
-  if (typeof legacy?.modelCatalog === 'function') {
-    return await legacy.modelCatalog()
-  }
-  throw new Error('neither modelController.catalog() nor sessionController.modelCatalog() is available on this Host')
+  throw new Error('modelController.catalog() is unavailable on this Host')
 }
 
 async function resolveModelRoute(ctx: Context, route: ModelRoute): Promise<ModelRoute> {
@@ -1653,7 +1637,7 @@ async function directoryExists(path: string): Promise<boolean> {
 
 /**
  * Read the main directory of one Workspace across DSH 0.4+ (`environments.mainDirectory`)
- * and DSH 0.2/0.3 (`workspace.path`).
+ * and DSH 0.3 (`workspace.path`).
  * @param registry - optional Workspace registry owning `environments`.
  * @param workspace - Workspace record.
  * @returns physical main directory, or undefined when unreadable.
@@ -1683,7 +1667,7 @@ function workspaceMainDirectory(
 
 /**
  * Read every directory owned by one Workspace's default environment (main directory first),
- * falling back to legacy `workspace.path` on DSH 0.2/0.3.
+ * falling back to `workspace.path` on DSH 0.3.
  * @param registry - optional Workspace registry owning `environments`.
  * @param workspace - Workspace record.
  * @returns ordered, deduplicated directory paths.
@@ -2020,7 +2004,7 @@ function safeWorkspaceList(registry: WorkspaceRegistryLike | undefined): readonl
 
 /**
  * Match Workspaces against an id, title, path, or directory tail (covering all
- * environment directories on DSH 0.4+ and legacy `workspace.path` on 0.2/0.3).
+ * environment directories on DSH 0.4+ and `workspace.path` on DSH 0.3).
  * @param registry - optional Workspace registry owning `environments`.
  * @param workspaces - registered Workspaces.
  * @param filter - non-empty caller filter string.
@@ -2116,15 +2100,13 @@ function matchesQuery(row: SessionRow, query: string): boolean {
  * Session projections without folding any log.
  * Attached Sessions answer from their live cut and `sessionQuery.getListMetadata`;
  * cold Sessions read the current-format projection cache first, falling back to
- * `{ acceptLowerFormatVersion: true }` for lower-format titles and then to the
- * legacy 0.2 projection cache service.
+ * `{ acceptLowerFormatVersion: true }` for lower-format titles.
  * @param ctx - Host context.
  * @param records - listed logical Sessions.
  * @returns projected metadata per Session id.
  */
 function projectedSessionInfo(ctx: Context, records: readonly SessionRecordLike[]): Map<string, ProjectedSessionInfo> {
   const projections = ctx.get('sessionProjections') as ProjectionsLike | undefined
-  const cache = ctx.get('sessionProjectionCache') as ProjectionCacheLike | undefined
   const listMetadataHost = ctx.sessionQuery as unknown as SessionListMetadataHost | undefined
   const attached = new Map(ctx.sessions.list().map(session => [session.id as string, session]))
   const liveKeys = ['title', 'subagent', 'agentPreset']
@@ -2138,10 +2120,8 @@ function projectedSessionInfo(ctx: Context, records: readonly SessionRecordLike[
     let lastPromptAt: number | undefined
     try {
       if (session !== undefined) {
-        if (projections !== undefined) {
-          snapshot = typeof projections.getProjections === 'function'
-            ? projections.getProjections(session, liveKeys)
-            : projections.snapshot?.(session, liveKeys)
+        if (typeof projections?.getProjections === 'function') {
+          snapshot = projections.getProjections(session, liveKeys)
         }
         if (typeof listMetadataHost?.getListMetadata === 'function') {
           const raw = listMetadataHost.getListMetadata(session)?.lastPromptAt
@@ -2150,8 +2130,6 @@ function projectedSessionInfo(ctx: Context, records: readonly SessionRecordLike[
       } else if (typeof projections?.getProjectionsFromCache === 'function') {
         snapshot = projections.getProjectionsFromCache(record.header, coldKeys)
           ?? projections.getProjectionsFromCache(record.header, lowerVersionKeys, { acceptLowerFormatVersion: true })
-      } else {
-        snapshot = cache?.cachedSnapshot?.(record.header, lowerVersionKeys)
       }
     } catch {
       // A projection that cannot answer for this Session falls back to defaults.

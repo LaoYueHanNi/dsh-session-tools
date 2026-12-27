@@ -21,17 +21,17 @@ Status: proposed
 将 `0.4.0-alpha.2` 的适配与演进拆分为**已通过双版本兼容先期落地的核心适配**、**留待 `0.4.0` RC/正式版推进的后续适配与可选特性**、以及**已核查无冲突清单**三部分。
 
 > [!NOTE]
-> 核心双版本兼容适配（Host 工作区环境模型兼容、`dsh.client.inject` 双列拆包、Session 面板永久删除/归档守卫，以及草稿引用自定义图标 `conversation.input.reference.icon`）已于 2026-12-26 落地实施，详见 [DR: DSH 0.4.0-alpha.2 双版本核心兼容适配与草稿引用图标](../implemented/2026-12-26-dsh-0-4-alpha2-dual-version-compat.md)。本提案保留仍待 `0.4.0` RC/稳定期推进的后续项。
+> 核心双版本兼容适配已于 2026-12-26 落地（[DR: DSH 0.4.0-alpha.2 双版本核心兼容适配与草稿引用图标](../implemented/2026-12-26-dsh-0-4-alpha2-dual-version-compat.md)），`devDependencies` 与真实宿主契约基线升级、入站折叠卡片 `0.4.0-rc.1` DOM 样式修复、以及 `0.2.x` 废弃收口（`0.3.x + 0.4.x`）已于 2026-12-27 落地（[DR: 升级至 DSH 0.4.0-rc.1 基线、废弃 0.2.x 并修复入站折叠卡片 DOM 样式](../implemented/2026-12-27-dsh-0-4-rc1-baseline-and-incoming-card-css.md)）。本提案仅保留仍待 `0.4.0` 正式版前决策的后续项。
 
-### 一、剩余待推进适配项（待 `0.4.0` RC/正式版收敛后实施）
+### 一、剩余待推进适配项（`0.4.0-rc.1` 进展与剩余项）
 
-1. **P0 · `devDependencies` 与真实宿主契约基线升级（[package.json](../../../package.json)、[tests/host-contracts.mjs](../../../tests/host-contracts.mjs)）**
-   - 待 `0.4.0-rc` 或正式版稳定发布后，将 `devDependencies` 升级至目标版本，类型引用切至拆包后的 `@deepseek-ai/dsh-client-commands` 与 `@deepseek-ai/dsh-client-input-trigger`，并用真实 `0.4.0` `WorkspaceRegistry` 验证契约测试。
+1. **已完成（2026-12-27）· `devDependencies` 与真实宿主契约基线升级（[package.json](../../../package.json)、[tests/host-contracts.mjs](../../../tests/host-contracts.mjs)）**
+   - 已升级至 `0.4.0-rc.1`（补充 `@deepseek-ai/dsh-client-commands` 与 `@deepseek-ai/dsh-client-input-trigger`），废弃 `0.2.x`（`engines.dsh` 升至 `>=0.3.0-rc.1`）并用真实 `0.4.0-rc.1` 宿主包与模拟注册表验证通过。
 2. **P0 · 划词转发 `popupFor.open` 去耦（[src/client/extensions.tsx](../../../src/client/extensions.tsx)）**
-   - 持续观察上游是否在 `0.4.0` 正式版前于 `CommandUi` 公开类似 `open(scope, name)` 的标准方法；
-   - 若上游确认保持弹窗打开私有（或运行时移除 `open`），则在保留 `typeof popup?.open === 'function'` 探测的基础上，为不支持的环境提供轻量受控的目标会话选择浮层（复用同一 `sessionOptions` 与 `fillComposer`），避免降级为「仅引用不选会话」的半截体验。
-3. **P1 · 真实 `0.4.0` Web 端到端回归验证**
-   - 在真实 `0.4.0` Web 服务下实测入站折叠卡片 CSS（`[data-session-incoming]` 与 `[data-slot]` / `[data-message-bubble]` / `[data-clock]`）、带代码块的多行划词 Markdown 转发、`/session-msg`、输入框自定义引用图标、右侧栏「会话消息」标签页及永久删除会话后的降级表现。
+   - 在 `0.4.0-rc.1` 中，`CommandUi` 公开 `CommandPopup` 仍只声明 `dismiss()`（`CommandUiRuntime` 运行时仍保留 `open()`）；已将 `ClientPopupController` 收窄为 `open?` + `dismiss?` 并补充仅含 `dismiss()` 的降级测试；
+   - 若上游正式版前确认保持弹窗打开私有（或运行时移除 `open`），再为不支持的环境补充轻量受控目标会话选择浮层。
+3. **部分完成（2026-12-27）· 真实 `0.4.0` Web 端到端回归验证**
+   - 已在 `0.4.0-rc.1` 真机回归中定位并修复入站折叠卡片 CSS 对 `[data-slot-factory="conversation.chat.user.content"]` 的嵌套匹配缺陷（[src/client/handoff-cards.tsx](../../../src/client/handoff-cards.tsx)、[tests/handoff-cards.mjs](../../../tests/handoff-cards.mjs)）；其余新特性（带代码块的多行划词 Markdown 转发、草稿引用图标、永久删除降级等）待进入正式发版验收前统一复核。
 
 ### 二、可跟进的新特性清单（按范围边界分级）
 
@@ -57,7 +57,7 @@ Status: proposed
 - **Cordis 事件选项对象（`cordis-event-options`）与 `std:timer`（`cordis-std-timer`）**：本插件所有 `ctx.on` 均为双参数，且未注入 `timer` 服务。
 - **Host 核心服务签名**：`sessionController.create` / `fork` / `prompt`、`sessions.flush`、`modelController.catalog`、`sessionQuery.listSessions` / `getListMetadata` / `readSurface`、`sessionProjections.getProjections` / `getProjectionsFromCache`、`tools.restrict` 均保持向后兼容；内置预设名册仍为 `standard`、`chat`、`ptc`、`minimal`、`cordis` 五项。
 - **原生会话工具现状（联动 [与 DSH 0.3.0-rc.1 原生会话工具的差异对照与演进路线](./2026-12-13-native-session-tools-diff-and-evolution.md)）**：在 `0.4.0-alpha.2` 的 `web-app` bundle 中，`tool-session-control` 仍为 `disabled: true`，`tool-session-list` 仍未默认挂载，暂不与本插件工具表产生默认冲突；但 `session-search-sqlite` 已默认挂载。
-- **Client 聊天槽位与样式**：`#11162` 与 `#11198` 未改变 `conversation.chat.user.before`、`conversation.chat.turnTail`、`conversation.user.text.node` 与 `conversation.chat.selection-actions` 的槽位契约；但本插件 [src/client/handoff-cards.tsx](../../../src/client/handoff-cards.tsx) 的入站折叠样式仍依赖 `[data-slot]:has(> [data-session-incoming]) ~ :has(> [data-message-bubble])` 及 `[data-clock]`，上游正在持续清理跨节点 `:has()` 与内部 DOM 属性，适配期须在真实 `0.4.0` Web 页面实测确认样式完好。
+- **Client 聊天槽位与样式**：`#11162` 与 `#11198` 未改变 `conversation.chat.user.before`、`conversation.chat.turnTail`、`conversation.user.text.node` 与 `conversation.chat.selection-actions` 的槽位契约；但 `0.4.0` 将用户消息正文移入 `conversation.chat.user.content` Factory 容器（`[data-slot-factory]` 内联 `display: contents`），使 [src/client/handoff-cards.tsx](../../../src/client/handoff-cards.tsx) 原有 `~ :has(> [data-message-bubble])` 失效——该问题已于 2026-12-27 修复并同步覆盖 `0.3.x` 与 `0.4.0-rc.1` DOM 结构。
 
 ## Alternatives considered
 

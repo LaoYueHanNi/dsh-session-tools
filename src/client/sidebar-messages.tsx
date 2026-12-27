@@ -11,8 +11,8 @@
  * - Live peer title, running state, and archive state come strictly from the already
  *   browser-synced `sessions.list` and optional `workspaces.list` snapshots.
  *
- * All Sidebar Right services attach through optional `ctx.inject(...)` so older DSH
- * hosts (e.g. 0.2.x without `sidebarRightTabs`) activate the plugin normally without
+ * All Sidebar Right services attach through optional `ctx.inject(...)` so minimal
+ * profiles or 0.3 hosts without `sidebarRightTabs` activate the plugin normally without
  * mounting this tab.
  *
  * @module dsh-session-tools/client/sidebar-messages

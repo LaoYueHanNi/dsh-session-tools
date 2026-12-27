@@ -9,7 +9,7 @@
 <p>
   <a href="https://www.npmjs.com/package/@laoyuehanni/dsh-session-tools"><img src="https://img.shields.io/npm/v/%40laoyuehanni%2Fdsh-session-tools?color=cb3837" alt="npm version" height="20" /></a>
   <a href="https://www.npmjs.com/package/@laoyuehanni/dsh-session-tools"><img src="https://img.shields.io/npm/dm/%40laoyuehanni%2Fdsh-session-tools?color=0ea5e9" alt="npm downloads" height="20" /></a>
-  <a href="https://github.com/deepseek-ai/deepseek-harness"><img src="https://img.shields.io/badge/dsh-%3E%3D0.2.2--rc.5-6366f1" alt="dsh >= 0.2.2-rc.5" height="20" /></a>
+  <a href="https://github.com/deepseek-ai/deepseek-harness"><img src="https://img.shields.io/badge/dsh-%3E%3D0.3.0--rc.1-6366f1" alt="dsh >= 0.3.0-rc.1" height="20" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/github/license/LaoYueHanNi/dsh-session-tools" alt="MIT License" height="20" /></a>
 </p>
 
@@ -42,7 +42,7 @@
 
 ## 安装
 
-需要 **dsh `>=0.2.2-rc.5`**、**Node `>=22.19`** 以及 **Web profile**（类型检查与真实宿主契约测试当前对齐 `0.3.0-rc.5`；0.3+ 新增前端扩展按需注入，旧宿主自动降级）。
+需要 **dsh `>=0.3.0-rc.1`**、**Node `>=22.19`** 以及 **Web profile**（类型检查与真实宿主契约测试当前对齐 `0.4.0-rc.1`，同时保持 `0.3.x` 与 `0.4.x` 双版本运行时兼容；可选前端扩展按需注入，精简 profile 或早期 `0.3.x` 宿主自动降级）。
 
 ```sh
 dsh plugin --profile web add @laoyuehanni/dsh-session-tools
@@ -171,7 +171,7 @@ dsh plugin --profile web remove @laoyuehanni/dsh-session-tools
 
 ## 已知限制
 
-- **旧版宿主（0.2.x）气泡里显示纯文本标记。** 在 DSH 0.3+ 上，插件通过 `uiConversation.userText` + `conversation.user.text.node` 将已发送消息中的 `[目标会话：<id>]` 渲染为可点击内联 Chip；缺少该扩展槽的旧宿主仍回退为纯文本。
+- **精简 profile 或早期 0.3.x 宿主气泡里显示纯文本标记。** 当宿主提供 `uiConversation.userText` 与 `conversation.user.text.node` 时，已发送消息中的 `[目标会话：<id>]` 会渲染为可点击内联 Chip；缺少该扩展槽的环境仍回退为纯文本。
 - **选择面板的 `detail` 槽是左对齐的**（共享 `popupSelect` 外壳），目录与活跃时间仍在右侧合并显示；不过在 DSH 0.3+ 上已通过 `group` 按工作区吸顶分组、并通过 `badge` 单独标注「运行中」状态。
 - **不保留跨重启的全局会话关系台账。** 插件只在当前会话的聊天历史里聚合并展示发出的交接记录，入站来源以 `[来自会话「…」(id)]` 信封留在目标会话历史里；上下文压缩之后，模型可能需要用 `session_list` 重新认一遍。
 - **日志没有记录预设的会话会多显示一次。** `/session-msg` 的可用性是同步判定的，而空白会话的组合要从 Host 异步读取，所以读取落定之前打开的第一个 `/` 菜单里这一行仍然在；首轮前切换预设时缓存会随会话行更新自动失效，此后的每个菜单——以及日志已记录预设的会话——都按最新快照判定。

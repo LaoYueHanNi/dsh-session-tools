@@ -74,9 +74,13 @@ export interface ClientComposerInput {
   state?: { getSnapshot?(): { readonly draft?: unknown } | null | undefined }
 }
 
-/** Narrow `popupFor` controller exposed by `commandUi` in DSH 0.3+. */
+/**
+ * Narrow `popupFor` controller exposed by `commandUi` in DSH 0.3+.
+ * Public `0.4.0` `CommandPopup` only declares `dismiss()`, so `open` is probed safely at runtime.
+ */
 export interface ClientPopupController {
-  open(
+  dismiss?(): void
+  open?(
     command: string,
     spec: {
       searchLabels?(): { readonly placeholder: string; readonly empty: string; readonly noResults: string }

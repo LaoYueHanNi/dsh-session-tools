@@ -334,6 +334,52 @@ assert.equal(openedPopups[0].context.sessionId, 'main')
 const forwardedPickerRows = await openedPopups[0].spec.options({ sessionId: 'main' }, new AbortController().signal)
 assert.deepEqual(plain(forwardedPickerRows.map(row => row.id)), ['peer-same', 'peer-other', 'peer-free', 'chat-main'])
 
+// Public 0.4.0 `CommandPopup` only guarantees `dismiss()`; when `open` is absent, selection forward still quotes and focuses composer.
+{
+  let focusOnlyCount = 0
+  const dismissOnlyInput = {
+    ...fakeInput,
+    focus: () => { focusOnlyCount++ },
+  }
+  const dismissOnlyRoot = new Context()
+  const dismissOnlySlots = new Map()
+  dismissOnlyRoot.provide('slots', {
+    inject: (_name, activate) => activate(),
+    register: (spec, component) => { dismissOnlySlots.set(`${spec.name}:${spec.key ?? spec.id ?? 'default'}`, { spec, component }) },
+  })
+  dismissOnlyRoot.provide('uiConversation', {
+    userText: { register: () => () => {} },
+    binding: () => ({ target: () => ({ getSnapshot: () => chatSnapshot, subscribe: () => () => {} }) }),
+  })
+  dismissOnlyRoot.provide('sessions', sessionsService)
+  dismissOnlyRoot.provide('workspaces', workspacesService)
+  dismissOnlyRoot.provide('conversation', { input: { for: () => dismissOnlyInput } })
+  dismissOnlyRoot.provide('remote', {})
+  dismissOnlyRoot.provide('commandUi', {
+    register: () => {},
+    popupFor: () => ({ dismiss: () => {} }),
+  })
+  dismissOnlyRoot.provide('inputTriggers', { registerSource: () => {} })
+  dismissOnlyRoot.plugin(client)
+  await tick()
+  const slot = dismissOnlySlots.get('conversation.chat.selection-actions:session-tools.send-selection')
+  let clearedCount = 0
+  let dismissedCount = 0
+  const btn = slot.component({
+    sessionId: 'main',
+    readText: () => '兼容降级引文',
+    clearSelection: () => { clearedCount++ },
+    dismiss: () => { dismissedCount++ },
+    ...slot.spec.inject('main'),
+    t: translate('zh'),
+  })
+  btn.props.onClick()
+  assert.equal(insertedQuotes.at(-1), '兼容降级引文')
+  assert.equal(clearedCount, 1)
+  assert.equal(dismissedCount, 1)
+  assert.equal(focusOnlyCount, 1)
+}
+
 // 5. Session panel activity tracker aggregates outbound handoffs and reflects live status.
 assert.equal(panelActivities.length, 1)
 const activity = panelActivities[0]

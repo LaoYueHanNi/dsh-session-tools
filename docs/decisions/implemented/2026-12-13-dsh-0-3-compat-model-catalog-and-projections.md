@@ -12,7 +12,10 @@ Status: implemented
 
 ## Decision
 
-1. **保持 `engines.dsh: ">=0.2.2-rc.5"` 下限与零运行时依赖，将 `devDependencies` 升级至 `0.3.0-rc.1` + Cordis 4.2.0 + React 19.3**：新增 `pnpm-workspace.yaml` 将 `@deepseek-ai/*` 加入 `minimumReleaseAgeExclude`，并在 `devDependencies` 中补齐 `@deepseek-ai/dsh-api-settings-controller`、`@deepseek-ai/dsh-session-data`、`@deepseek-ai/dsh-session-data-persisted`、`@deepseek-ai/dsh-session-store` 供编译与真实宿主契约测试使用。
+> [!NOTE]
+> 本决策中保留 `engines.dsh: ">=0.2.2-rc.5"` 下限与 `0.2.x` 运行时回退分支（`sessionController.modelCatalog()`、`sessionProjections.snapshot()`、`sessionProjectionCache.cachedSnapshot()`）的部分已于 2026-12-27 由 [DR: 升级至 DSH 0.4.0-rc.1 基线、废弃 0.2.x 并修复入站折叠卡片 DOM 样式](./2026-12-27-dsh-0-4-rc1-baseline-and-incoming-card-css.md) 取代。`origin === 'side'` 默认过滤与面向 `modelController.catalog()` / `getProjections` / `getProjectionsFromCache` 的适配继续生效。
+
+1. **升级 `devDependencies` 至 DSH `0.3.0-rc.1`（历史阶段；当前已升至 `0.4.0-rc.1`）**：新增 `pnpm-workspace.yaml` 将 `@deepseek-ai/*` 加入 `minimumReleaseAgeExclude`，并在 `devDependencies` 中补齐 `@deepseek-ai/dsh-api-settings-controller`、`@deepseek-ai/dsh-session-data`、`@deepseek-ai/dsh-session-data-persisted`、`@deepseek-ai/dsh-session-store` 供编译与真实宿主契约测试使用。
 2. **双代兼容的模型目录读取（`readModelCatalog`）**：在 [src/index.ts](../../../src/index.ts) 中优先读取 `ctx.get('modelController')?.catalog()`（0.3.0-rc.1+），缺失时回退至旧版 `ctx.sessionController.modelCatalog()`（0.2.2-rc.5），两者均不可用时给出明确诊断错误。
 3. **双代兼容的投影标题读取（`projectedTitles`）与默认过滤侧边对话（`origin: 'side'`）**：在线会话优先调用 `sessionProjections.getProjections(session, keys)`（回退至 `snapshot`），冷会话优先调用 `sessionProjections.getProjectionsFromCache(header, keys)`（回退至 `sessionProjectionCache.cachedSnapshot`）；同时将 `SessionHeaderLike.origin` 放宽为 `string`，并在 `session_list`（`collectSessions`）与前端候选会话选择器中默认过滤 `origin === 'side'`（对齐宿主左侧边栏，避免 `sidechat` 临时侧边追问会话混入跨会话发现与投递列表）。
 4. **更新真实宿主契约测试（[tests/host-contracts.mjs](../../../tests/host-contracts.mjs) 与 [tests/candidate-picker.mjs](../../../tests/candidate-picker.mjs)）**：切换至真实的 0.3.0-rc.1 宿主组合（`PersistedSessionDataService` + `SessionStore` + `SessionProjectionRegistry` + `SessionQueryEngine`），并补齐 `modelController.catalog()`、旧版 `modelCatalog()` 回退、`getProjections` / `getProjectionsFromCache` 与 `origin: 'side'` 默认过滤的回归断言。

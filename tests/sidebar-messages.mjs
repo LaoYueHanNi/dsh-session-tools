@@ -1,7 +1,7 @@
 /**
  * Behavioural tests for the Right-Sidebar "Session messages" tab bundled into lib/client.js
  * and its exported pure projection helpers in lib/client/sidebar-messages.js:
- * 1. Graceful degradation when the host lacks `sidebarRightTabs` (older DSH 0.2.x / minimal profile).
+ * 1. Graceful degradation when the host lacks `sidebarRightTabs` (minimal profile / 0.3 host without the tab service).
  * 2. Strict Cordis `inject` boundary compliance, tab definition + guide entry + shortcut registration.
  * 3. Outbound + inbound collection, reverse-chronological interleaving, reply / created / forked /
  *    createdBy / steering / legacy handoff recognition.

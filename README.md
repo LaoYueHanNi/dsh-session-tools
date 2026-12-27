@@ -9,7 +9,7 @@
 <p>
   <a href="https://www.npmjs.com/package/@laoyuehanni/dsh-session-tools"><img src="https://img.shields.io/npm/v/%40laoyuehanni%2Fdsh-session-tools?color=cb3837" alt="npm version" height="20" /></a>
   <a href="https://www.npmjs.com/package/@laoyuehanni/dsh-session-tools"><img src="https://img.shields.io/npm/dm/%40laoyuehanni%2Fdsh-session-tools?color=0ea5e9" alt="npm downloads" height="20" /></a>
-  <a href="https://github.com/deepseek-ai/deepseek-harness"><img src="https://img.shields.io/badge/dsh-%3E%3D0.2.2--rc.5-6366f1" alt="dsh >= 0.2.2-rc.5" height="20" /></a>
+  <a href="https://github.com/deepseek-ai/deepseek-harness"><img src="https://img.shields.io/badge/dsh-%3E%3D0.3.0--rc.1-6366f1" alt="dsh >= 0.3.0-rc.1" height="20" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/github/license/LaoYueHanNi/dsh-session-tools" alt="MIT License" height="20" /></a>
 </p>
 
@@ -42,7 +42,7 @@
 
 ## Installation
 
-Requires **dsh `>=0.2.2-rc.5`**, **Node `>=22.19`**, and a **Web profile** (type-checked and contract-tested against `0.3.0-rc.5`; 0.3+ UI extensions attach optionally and degrade gracefully on older hosts).
+Requires **dsh `>=0.3.0-rc.1`**, **Node `>=22.19`**, and a **Web profile** (type-checked and contract-tested against `0.4.0-rc.1`, with dual runtime compatibility for `0.3.x` and `0.4.x`; optional UI extensions attach conditionally and degrade gracefully on minimal profiles or earlier `0.3.x` hosts).
 
 ```sh
 dsh plugin --profile web add @laoyuehanni/dsh-session-tools
@@ -159,7 +159,7 @@ The only runtime dependency is the peer `@deepseek-ai/schemastery` (`>=3.20.0 <4
 
 ## Known limitations
 
-- **Plain text marker on legacy 0.2.x hosts.** On DSH 0.3+, the sent `[Target session: <id>]` marker renders as a clickable inline chip through `uiConversation.userText` and `conversation.user.text.node`; older hosts without that slot fall back to plain text.
+- **Plain text marker on minimal profiles or earlier 0.3.x hosts.** When `uiConversation.userText` and `conversation.user.text.node` are present, the sent `[Target session: <id>]` marker renders as a clickable inline chip; hosts without those slots fall back to plain text.
 - **The picker's `detail` slot is left-aligned** in the shared `popupSelect` shell, so the directory and activity time remain combined on the right, though DSH 0.3+ groups rows by Workspace (`group`) and highlights running targets with a dedicated `badge`.
 - **No global cross-restart relationship ledger.** Outbound handoffs are aggregated from the current conversation's own history, and inbound provenance survives as the `[来自会话「…」(id)]` envelope in the target's history; after context compaction, call `session_list` to re-derive targets when needed.
 - **A Session whose log records no preset shows the row once.** `/session-msg` availability is synchronous, while a blank Session's composition is read from the Host asynchronously, so the first `/` menu opened before that read settles still lists the row. Switching presets before the first turn invalidates the cached read when the Session row updates, and every later menu answers from the latest snapshot.
