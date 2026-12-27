@@ -27,8 +27,11 @@ Status: implemented
    - 样式全部基于 DSH `--dsw-alias-*` 主题变量与 `@container (max-width: 240px)` 窄宽度适配，支持 `:focus-visible`、列表上下方向键导航与 `prefers-reduced-motion`。
    - 预览截断基于 `Intl.Segmenter`（`sentence` + `grapheme`，无则回退 `Array.from`），保证 CJK、Emoji 代理对与 ZWJ 组合字符不被截断撕裂。
    - 原始节点解析结果按 `snapshot.nodes.values()` 数组引用做 `WeakMap` 缓存，使 `sessions.list` 高频心跳不重复扫描聊天节点；超过 100 条记录时默认首屏渲染 100 条并提供增量「加载更多」。
-4. **严格降级与 Cordis 边界**：
-   - 所有右侧栏注册均经可选 `ctx.inject(['sidebarRightTabs', 'slots', 'uiConversation', 'sessions'], ...)` 挂载，未声明在数组中的可选服务（`uiWorkspace`、`workspaces`、`locale`）统一经 `scope.get(...)` 读取；旧版宿主无 `sidebarRightTabs` 时插件其余能力正常激活。
+4. **互斥双宿主适配与严格降级（`betterSidebar` 优先，原生 `sidebarRightTabs` 兜底）**：
+   - 参考同系列插件 `dsh-token-usage` 的双宿主适配模式，对可选第三方 `ctx.betterSidebar` 采用纯结构化类型探针（零运行时依赖 `dsh-better-sidebar`）与 `queueMicrotask` 初始化兜底，并在检测到 `betterSidebar` 时严格卸载原生 `sidebarRightTabs` + `slots` 注册，改以 `betterSidebar.registerTab` 注册单实例标签页（`id: 'dsh-session-tools:messages'`、`nativeKind: 'session-messages'`、`order: 40`、`single: true`）。
+   - `nativeKind: 'session-messages'` 保证与原生 `sidebar://session-messages` 持久化地址无缝兼容，同时纳入 `dsh-better-sidebar` 的设置页开关、排序与底部工作台管理；当 `betterSidebar` 未安装或卸载时自动回退激活原生 `sidebarRightTabs` + `slots`，快捷键 `session-tools.messages` 同步按当前活跃宿主路由至 `betterSidebar.openTab` 或 `sidebarRight.openTabFromTarget`。
+   - 监听客户端 `locale` 首次就绪通知：若桌面端异步 `locale` 晚于 `betterSidebar.registerTab` 到达，自动刷新一次描述符注册以驱动 `NativeGuide` 立刻重绘本地化标题。
+   - 所有右侧栏注册均经可选 `ctx.inject(...)` 挂载，未声明在数组中的可选服务（`uiWorkspace`、`workspaces`、`locale`、`uiSession`）统一经 `scope.get(...)` 读取；旧版宿主无 `sidebarRightTabs` 与 `betterSidebar` 时插件其余能力正常激活。
 
 ## Alternatives considered
 

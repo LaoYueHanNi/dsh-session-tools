@@ -814,4 +814,163 @@ assert.match(entry, /--dsw-alias-interactive-bg-hover/)
   await secondFork.dispose()
 }
 
+// ---------------------------------------------------------------------------
+// 9. Better Sidebar dual-host adapter:
+//    - Prefers `betterSidebar.registerTab` over native `sidebarRightTabs` (strictly mutually exclusive).
+//    - Refreshes `betterSidebar` registration once when `locale` arrives late (cold-start race).
+//    - Renders full localized SessionMessagesBody via `betterSidebar` component props.
+//    - Routes shortcut command through `betterSidebar.openTab`.
+//    - Switches cleanly when `betterSidebar` mounts late and falls back to native when it unloads.
+// ---------------------------------------------------------------------------
+{
+  const bsRoot = new Context()
+  const bsRegisteredTabs = new Map()
+  const bsRegisterHistory = []
+  const bsOpenedTabs = []
+  const nativeTabSet = new Set()
+  const nativeSlotMap = new Map()
+  const bsShortcutMap = new Map()
+  const bsOpenedSessions = []
+  let bsLocaleLang = 'zh'
+  let bsLocaleDicts
+
+  const betterSidebarService = {
+    registerTab(spec) {
+      if (bsRegisteredTabs.has(spec.id)) {
+        throw new Error(`duplicate betterSidebar tab ${spec.id}`)
+      }
+      bsRegisteredTabs.set(spec.id, spec)
+      bsRegisterHistory.push({ id: spec.id, titleAtRegister: typeof spec.title === 'function' ? spec.title() : spec.title })
+      return () => {
+        if (bsRegisteredTabs.get(spec.id) === spec) bsRegisteredTabs.delete(spec.id)
+      }
+    },
+    openTab(seed, scope) {
+      bsOpenedTabs.push({ seed, scope })
+    },
+  }
+
+  bsRoot.provide('slots', {
+    inject: (_name, activate) => activate(),
+    register: (spec, component) => {
+      const key = `${spec.name}:${spec.key ?? spec.id ?? 'default'}`
+      nativeSlotMap.set(key, { spec, component })
+      return () => { nativeSlotMap.delete(key) }
+    },
+  })
+  bsRoot.provide('uiConversation', {
+    binding: () => ({ target: () => strictChatStore }),
+  })
+  bsRoot.provide('sessions', {
+    list: strictSessionsStore,
+    scope: sessionId => ({ sessionId }),
+  })
+  bsRoot.provide('workspaces', { list: strictWorkspacesStore })
+  bsRoot.provide('uiWorkspace', { openSession: id => bsOpenedSessions.push(id) })
+  bsRoot.provide('conversation', { input: { for: () => ({ setDraft: () => {} }) } })
+  bsRoot.provide('remote', {})
+  bsRoot.provide('commandUi', { register: () => () => {} })
+  bsRoot.provide('inputTriggers', { registerSource: () => () => {} })
+  bsRoot.provide('sidebarRightTabs', {
+    register: def => {
+      nativeTabSet.add(def)
+      return () => { nativeTabSet.delete(def) }
+    },
+  })
+  bsRoot.provide('sidebarRight', {
+    openTab: () => {},
+    commandTarget: () => ({ sessionId: 'main' }),
+    openTabFromTarget: () => {},
+  })
+  bsRoot.provide('shortcuts', {
+    register: cmd => {
+      bsShortcutMap.set(cmd.id, cmd)
+      return () => { bsShortcutMap.delete(cmd.id) }
+    },
+  })
+
+  // Start without betterSidebar and without locale -> native host activates first
+  const pluginFork = bsRoot.plugin(client)
+  await tick()
+  assert.equal(nativeTabSet.size, 1, 'native sidebarRightTabs activates when betterSidebar is absent')
+  assert.equal(nativeSlotMap.has('sidebar.right.pane.tab:@laoyuehanni/dsh-session-tools'), true)
+  assert.equal(bsRegisteredTabs.size, 0)
+
+  // Provide betterSidebar dynamically -> native must tear down and betterSidebar must take over
+  const bsProviderFork = bsRoot.plugin(ctx => {
+    ctx.provide('betterSidebar', betterSidebarService)
+  })
+  await tick()
+  assert.equal(nativeTabSet.size, 0, 'native tab must be torn down when betterSidebar activates')
+  assert.equal(nativeSlotMap.has('sidebar.right.pane.tab:@laoyuehanni/dsh-session-tools'), false)
+  assert.equal(nativeSlotMap.has('sidebar.right.pane.tab.title:@laoyuehanni/dsh-session-tools'), false)
+  assert.equal(bsRegisteredTabs.size, 1)
+
+  const initialDescriptor = bsRegisteredTabs.get('dsh-session-tools:messages')
+  assert.ok(initialDescriptor, 'registered under stable dsh-session-tools:messages id')
+  assert.equal(initialDescriptor.nativeKind, 'session-messages')
+  assert.equal(initialDescriptor.single, true)
+  assert.equal(initialDescriptor.order, 40)
+  assert.equal(initialDescriptor.title(), 'Session messages')
+
+  // Now provide `locale` late -> betterSidebar registration refreshes once so NativeGuide repaints in Chinese
+  bsRoot.provide('locale', {
+    register: (_ns, dicts) => {
+      bsLocaleDicts = dicts
+      return () => { bsLocaleDicts = undefined }
+    },
+    bind: () => (key, params) => {
+      const template = bsLocaleDicts?.[bsLocaleLang]?.[key] ?? bsLocaleDicts?.en?.[key] ?? key
+      if (!params) return template
+      return template.replace(/\{(\w+)\}/g, (token, name) => (name in params ? String(params[name]) : token))
+    },
+    subscribe: () => () => {},
+    getSnapshot: () => ({ locale: bsLocaleLang }),
+  })
+  await tick()
+  assert.equal(bsRegisterHistory.length, 2, 'late locale arrival triggers a one-shot betterSidebar refresh')
+  assert.equal(bsRegisterHistory[1].titleAtRegister, '会话消息')
+
+  const descriptor = bsRegisteredTabs.get('dsh-session-tools:messages')
+  assert.equal(descriptor.title(), '会话消息')
+  assert.equal(descriptor.description(), '集中查看本会话发出与收到的跨会话消息')
+  const iconEl = descriptor.icon(16)
+  resetHooks()
+  const iconSvgs = findAll(iconEl, el => el.type === 'svg' && el.props['data-dsh-session-tools-icon'] === '')
+  assert.equal(iconSvgs.length, 1)
+
+  // Render the betterSidebar tab component with scope.sessionId
+  resetHooks()
+  const bsTree = renderWithHooks(descriptor.component, {
+    scope: { sessionId: 'main' },
+    visible: true,
+  })
+  const bsFilters = findAll(bsTree, el => el.type === 'button' && el.props['data-dsh-sm-filter'])
+  assert.equal(bsFilters.length, 3)
+  assert.equal(textContent(bsFilters[0]), '全部8')
+  const bsRows = findAll(bsTree, el => el.type === 'button' && el.props['data-dsh-sm-row'] === '')
+  assert.equal(bsRows.length, 6)
+  bsRows[1].props.onClick()
+  assert.equal(bsOpenedSessions.at(-1), 'migrate')
+
+  // Shortcut routes through betterSidebar.openTab when betterSidebar is active
+  const bsCmd = bsShortcutMap.get('session-tools.messages')
+  assert.ok(bsCmd)
+  const resolved = bsCmd.resolve({ target: null })
+  assert.equal(resolved.status, 'handled')
+  resolved.run()
+  assert.equal(bsOpenedTabs.length, 1)
+  assert.equal(bsOpenedTabs[0].seed.type, 'dsh-session-tools:messages')
+  assert.equal(bsOpenedTabs[0].scope.sessionId, 'main')
+
+  // Unload betterSidebar -> native host automatically restores
+  await bsProviderFork.dispose()
+  await tick()
+  assert.equal(bsRegisteredTabs.size, 0)
+  assert.equal(nativeTabSet.size, 1, 'native sidebarRightTabs must restore when betterSidebar unloads')
+  assert.equal(nativeSlotMap.has('sidebar.right.pane.tab:@laoyuehanni/dsh-session-tools'), true)
+
+  await pluginFork.dispose()
+}
+
 console.log('sidebar messages: all assertions passed')

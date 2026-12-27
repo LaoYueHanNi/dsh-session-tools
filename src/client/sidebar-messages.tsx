@@ -22,16 +22,19 @@ import React, { useCallback, useEffect, useId, useMemo, useRef, useState, useSyn
 import type { Context as ClientContext } from '@deepseek-ai/cordis'
 import type { ChatNode, ChatSnapshot, ToolCallBlock } from '@deepseek-ai/dsh-client-ui-chat/client'
 import type { SessionId } from '@deepseek-ai/dsh-session'
-import type { ClientSessionList, ClientWorkspaceList } from './extensions.tsx'
+import { activeMainSessionId, type ClientSessionList, type ClientWorkspaceList } from './extensions.tsx'
 import { isHandoffRequest } from './handoff-cards.tsx'
 
 /** Unique implementation identity registered in `sidebarRightTabs` and keyed pane slots. */
 export const SESSION_MESSAGES_TAB_ID = '@laoyuehanni/dsh-session-tools'
 
+/** Stable descriptor id registered in third-party `betterSidebar` when present. */
+export const SESSION_MESSAGES_BETTER_SIDEBAR_TAB_ID = 'dsh-session-tools:messages'
+
 /** Tab kind opened via `sidebarRight.openTab('session-messages')` and guide entries. */
 export const SESSION_MESSAGES_TAB_KIND = 'session-messages'
 
-/** Shortcut command id registered when the host exposes `shortcuts` + `sidebarRight`. */
+/** Shortcut command id registered when the host exposes `shortcuts` + a right-sidebar host. */
 export const SESSION_MESSAGES_COMMAND_ID = 'session-tools.messages'
 
 /** Filter tab selection for the Session messages list. */
@@ -71,6 +74,54 @@ export interface SidebarMessagesHost {
   readonly isAvailable: (sessionId: string) => boolean
   readonly isLocaleReady?: () => boolean
   readonly onLocaleReady?: (listener: () => void) => () => void
+}
+
+/** Narrow props passed by `betterSidebar.registerTab` to a registered tab component. */
+export interface BetterSidebarSessionMessagesProps {
+  readonly sessionId?: SessionId
+  readonly scope?: { readonly sessionId?: SessionId }
+  readonly params?: { readonly sessionId?: SessionId }
+  readonly tab?: {
+    readonly id?: string
+    readonly params?: { readonly sessionId?: SessionId }
+  }
+  readonly visible?: boolean
+}
+
+/** Minimal `ctx.betterSidebar` tab descriptor (zero runtime dependency on `dsh-better-sidebar`). */
+export interface BetterSidebarTabSpecLike {
+  readonly id: string
+  readonly nativeKind?: string
+  readonly title: string | (() => string)
+  readonly description?: string | (() => string)
+  readonly icon?: React.ReactNode | ((size: number) => React.ReactNode)
+  readonly order?: number
+  readonly single?: boolean
+  readonly dedupeKey?: (tab?: unknown) => string | undefined
+  readonly component: React.ComponentType<BetterSidebarSessionMessagesProps>
+}
+
+/** Minimal `ctx.betterSidebar` service face (third-party plugin, optional). */
+export interface BetterSidebarLike {
+  registerTab(spec: BetterSidebarTabSpecLike): (() => void) | void
+  openTab(
+    seed: { readonly type: string; readonly sessionId?: SessionId },
+    scope?: { readonly sessionId: SessionId },
+  ): void
+  closeTab?(tabId: string, scope?: { readonly sessionId: SessionId }): void
+}
+
+/** Optional observable active-session key source exposed by `uiSession.adapter.current`. */
+interface CurrentSessionKeySource {
+  getSnapshot(): { readonly key?: string } | undefined
+  subscribe(listener: () => void): () => void
+}
+
+/** Type guard for optional third-party `betterSidebar` service availability. */
+export function isBetterSidebarLike(candidate: unknown): candidate is BetterSidebarLike {
+  if (typeof candidate !== 'object' || candidate === null) return false
+  const bs = candidate as Partial<BetterSidebarLike>
+  return typeof bs.registerTab === 'function' && typeof bs.openTab === 'function'
 }
 
 /** Narrow live chat subscription matching `uiConversation.binding(id).target('chat')`. */
@@ -1059,9 +1110,101 @@ export function SessionMessagesBody({
   )
 }
 
+/** Normalize a non-empty Session id candidate from host props or adapters. */
+function normalizeSessionId(candidate: unknown): SessionId | undefined {
+  return typeof candidate === 'string' && candidate.trim() !== ''
+    ? (candidate as SessionId)
+    : undefined
+}
+
 /**
- * Optionally mount the Right-Sidebar "Session messages" tab type, body, title,
- * guide entry, and shortcut command. Hosts without `sidebarRightTabs` skip cleanly.
+ * Create a self-contained tab body component for `betterSidebar.registerTab`.
+ * Resolves the active `sessionId` from `scope`, tab params, `uiSession.adapter.current`,
+ * or `sessions.list`, then delegates rendering to {@link SessionMessagesBody}.
+ */
+function createBetterSidebarSessionMessagesComponent(deps: {
+  readonly getContext: () => ClientContext
+  readonly getBindingOf: () => ((sessionId: SessionId) => { target(name: 'chat'): LocalChatSource }) | undefined
+  readonly getSessionsList: () => ClientSessionList | undefined
+  readonly t: (key: string, params?: Record<string, string>) => string
+}): React.ComponentType<BetterSidebarSessionMessagesProps> {
+  const { getContext, getBindingOf, getSessionsList, t } = deps
+
+  return function BetterSidebarSessionMessagesView(props: BetterSidebarSessionMessagesProps) {
+    const scopeCtx = getContext()
+    const sessionsList = getSessionsList()
+    const currentSource = (scopeCtx.get('uiSession' as never) as {
+      readonly adapter?: { readonly current?: CurrentSessionKeySource }
+    } | undefined)?.adapter?.current
+
+    const subscribeCurrent = useCallback(
+      (listener: () => void) => currentSource?.subscribe?.(listener) ?? NOOP,
+      [currentSource],
+    )
+    const getCurrentKey = useCallback(
+      () => currentSource?.getSnapshot?.()?.key,
+      [currentSource],
+    )
+    const subscribeSessions = useCallback(
+      (listener: () => void) => sessionsList?.subscribe?.(listener) ?? NOOP,
+      [sessionsList],
+    )
+    const getActiveMainId = useCallback(
+      () => activeMainSessionId(sessionsList),
+      [sessionsList],
+    )
+
+    const currentKey = useSyncExternalStore(subscribeCurrent, getCurrentKey)
+    const mainSessionId = useSyncExternalStore(subscribeSessions, getActiveMainId)
+
+    const sessionId = normalizeSessionId(props.scope?.sessionId)
+      ?? normalizeSessionId(props.sessionId)
+      ?? normalizeSessionId(props.params?.sessionId)
+      ?? normalizeSessionId(props.tab?.params?.sessionId)
+      ?? normalizeSessionId(currentKey)
+      ?? normalizeSessionId(mainSessionId)
+
+    const bindingOf = getBindingOf()
+    const chat = useMemo(
+      () => (sessionId !== undefined && bindingOf !== undefined ? bindingOf(sessionId).target('chat') : undefined),
+      [bindingOf, sessionId],
+    )
+    const useTabInfo = useCallback(
+      () => ({ tab: { visible: props.visible !== false } }),
+      [props.visible],
+    )
+
+    if (sessionId === undefined || chat === undefined) return null
+
+    const navigation = scopeCtx.get('uiWorkspace') as { openSession?: (id: SessionId) => void } | undefined
+    const workspaces = scopeCtx.get('workspaces') as { list?: ClientWorkspaceList } | undefined
+    const locale = scopeCtx.get('locale') as LocaleObservable | undefined
+
+    const openSession = typeof navigation?.openSession === 'function'
+      ? (id: SessionId) => { navigation.openSession?.(id) }
+      : undefined
+
+    return (
+      <SessionMessagesBody
+        sessionId={sessionId}
+        chat={chat}
+        {...(sessionsList === undefined ? {} : { sessionsList })}
+        {...(workspaces?.list === undefined ? {} : { workspacesList: workspaces.list })}
+        {...(locale === undefined ? {} : { locale })}
+        {...(openSession === undefined ? {} : { openSession })}
+        useTabInfo={useTabInfo}
+        t={t}
+      />
+    )
+  }
+}
+
+/**
+ * Optionally mount the Right-Sidebar "Session messages" tab, preferring
+ * `betterSidebar.registerTab` when the third-party Better Sidebar plugin is
+ * active and falling back cleanly to native `sidebarRightTabs` + `slots`
+ * otherwise. The two host adapters stay strictly mutually exclusive so the
+ * `session-messages` kind and guide entry are never registered twice.
  * @param ctx - client root context.
  * @param host - shared helpers owned by `src/client/index.ts`.
  */
@@ -1081,96 +1224,391 @@ export function registerSessionMessagesTab(ctx: ClientContext, host: SidebarMess
     }
   }
 
-  ctx.inject(['sidebarRightTabs', 'slots', 'uiConversation', 'sessions'], (scope) => {
-    const typed = scope as TabScope
+  let disposed = false
+  let activeHost: 'none' | 'better-sidebar' | 'native' = 'none'
+  let registeredWithLocale = false
+
+  let betterSidebar: BetterSidebarLike | undefined
+  let betterSidebarCtx: TabScope | undefined
+  let betterSidebarDisposers: Array<() => void> = []
+
+  let nativeScope: TabScope | undefined
+  let nativeDisposers: Array<() => void> = []
+
+  let shortcutsScope: (ClientContext & {
+    effect?(execute: () => unknown, label?: string): unknown
+    shortcuts?: ShortcutsService
+  }) | undefined
+  let sidebarRight: SidebarRightService | undefined
+  let shortcutDispose: (() => void) | undefined
+
+  const disposeList = (disposers: Array<() => void>): void => {
+    while (disposers.length > 0) {
+      const fn = disposers.pop()
+      try {
+        fn?.()
+      } catch {
+        // Ignore teardown failures from already-disposed host services.
+      }
+    }
+  }
+
+  const formatForBody = (key: string, params?: Record<string, string>): string => host.t(key, params)
+
+  const syncShortcut = (): void => {
+    const canOpen = activeHost === 'better-sidebar'
+      ? betterSidebar !== undefined
+      : (sidebarRight !== undefined && activeHost === 'native')
+    if (!canOpen || shortcutsScope?.shortcuts === undefined || disposed) {
+      if (shortcutDispose !== undefined) {
+        const dispose = shortcutDispose
+        shortcutDispose = undefined
+        try {
+          dispose()
+        } catch {
+          // Ignore teardown failures on an already-disposed shortcuts host.
+        }
+      }
+      return
+    }
+    if (shortcutDispose !== undefined) return
+
+    try {
+      const maybeDispose = shortcutsScope.shortcuts.register({
+        id: SESSION_MESSAGES_COMMAND_ID,
+        label: () => host.t('sidebar.title'),
+        aliases: ['session messages', 'handoff messages', '会话消息'],
+        defaults: {},
+        regions: ['page', 'editable', 'terminal'],
+        modals: [],
+        resolve: ({ target: element }) => {
+          const sr = sidebarRight
+          const bs = activeHost === 'better-sidebar' ? betterSidebar : undefined
+          if (bs !== undefined) {
+            const targetFromHost = typeof sr?.commandTarget === 'function' ? sr.commandTarget(element) : undefined
+            const list = betterSidebarCtx?.sessions?.list ?? nativeScope?.sessions?.list
+            const targetSessionId = normalizeSessionId(targetFromHost?.sessionId)
+              ?? normalizeSessionId(activeMainSessionId(list))
+            if (targetSessionId === undefined) {
+              return { status: 'blocked', reason: host.t('sidebar.shortcut.noSession') }
+            }
+            if (!host.isAvailable(targetSessionId)) {
+              return { status: 'blocked', reason: host.t('sidebar.shortcut.unavailable') }
+            }
+            return {
+              status: 'handled',
+              run: () => {
+                bs.openTab(
+                  { type: SESSION_MESSAGES_BETTER_SIDEBAR_TAB_ID, sessionId: targetSessionId },
+                  { sessionId: targetSessionId },
+                )
+              },
+            }
+          }
+          if (sr === undefined) return { status: 'blocked', reason: host.t('sidebar.shortcut.noSession') }
+          if (typeof sr.commandTarget === 'function' && typeof sr.openTabFromTarget === 'function') {
+            const target = sr.commandTarget(element)
+            if (target === undefined) return { status: 'blocked', reason: host.t('sidebar.shortcut.noSession') }
+            if (!host.isAvailable(target.sessionId)) {
+              return { status: 'blocked', reason: host.t('sidebar.shortcut.unavailable') }
+            }
+            return {
+              status: 'handled',
+              run: () => { sr.openTabFromTarget?.(SESSION_MESSAGES_TAB_KIND, target) },
+            }
+          }
+          return {
+            status: 'handled',
+            run: () => { sr.openTab(SESSION_MESSAGES_TAB_KIND) },
+          }
+        },
+      })
+      if (typeof maybeDispose === 'function') shortcutDispose = maybeDispose
+    } catch {
+      shortcutDispose = undefined
+    }
+  }
+
+  const teardownNative = (): void => {
+    disposeList(nativeDisposers)
+    if (activeHost === 'native') {
+      activeHost = 'none'
+      registeredWithLocale = false
+      syncShortcut()
+    }
+  }
+
+  const teardownBetterSidebar = (): void => {
+    disposeList(betterSidebarDisposers)
+    betterSidebar = undefined
+    if (activeHost === 'better-sidebar') {
+      activeHost = 'none'
+      registeredWithLocale = false
+      syncShortcut()
+    }
+  }
+
+  const registerBetterSidebarTab = (bs: BetterSidebarLike, scope: TabScope): boolean => {
+    const disposers: Array<() => void> = []
+    try {
+      const bindingOf = typeof scope.uiConversation?.binding === 'function'
+        ? scope.uiConversation.binding.bind(scope.uiConversation)
+        : undefined
+      const BetterSidebarComponent = createBetterSidebarSessionMessagesComponent({
+        getContext: () => scope,
+        getBindingOf: () => bindingOf,
+        getSessionsList: () => scope.sessions?.list,
+        t: formatForBody,
+      })
+      if (typeof document !== 'undefined') {
+        const unmountStyle = mountSidebarMessagesStyle()
+        if (typeof unmountStyle === 'function') disposers.push(unmountStyle)
+      }
+      const disposeTab = bs.registerTab({
+        id: SESSION_MESSAGES_BETTER_SIDEBAR_TAB_ID,
+        nativeKind: SESSION_MESSAGES_TAB_KIND,
+        title: () => host.t('sidebar.title'),
+        description: () => host.t('sidebar.guideDescription'),
+        icon: (size: number) => React.createElement(PluginSessionMessagesIcon, { size }),
+        order: 40,
+        single: true,
+        dedupeKey: () => SESSION_MESSAGES_TAB_KIND,
+        component: BetterSidebarComponent,
+      })
+      if (typeof disposeTab === 'function') disposers.push(disposeTab)
+      betterSidebarDisposers = disposers
+      registeredWithLocale = host.isLocaleReady?.() ?? true
+      return true
+    } catch {
+      disposeList(disposers)
+      return false
+    }
+  }
+
+  const activateBetterSidebar = (bs: BetterSidebarLike, scope: TabScope): void => {
+    if (disposed) return
+    if (activeHost === 'better-sidebar' && betterSidebar === bs) return
+    // Tear down native registrations first so the two hosts never compete for `session-messages`.
+    teardownNative()
+    teardownBetterSidebar()
+    betterSidebar = bs
+    betterSidebarCtx = scope
+    if (!registerBetterSidebarTab(bs, scope)) {
+      betterSidebar = undefined
+      return
+    }
+    activeHost = 'better-sidebar'
+    syncShortcut()
+  }
+
+  const tryActivateNative = (): void => {
+    if (disposed) return
+    // Better Sidebar always wins when present.
+    if (betterSidebar !== undefined || activeHost === 'better-sidebar') return
+    if (activeHost === 'native' || nativeScope === undefined) return
+    const typed = nativeScope
     if (typeof typed.sidebarRightTabs?.register !== 'function') return
     if (typeof typed.uiConversation?.binding !== 'function') return
     const bindingOf = typed.uiConversation.binding.bind(typed.uiConversation)
+    const disposers: Array<() => void> = []
 
-    typed.effect?.(() => typed.sidebarRightTabs?.register({
-      id: SESSION_MESSAGES_TAB_ID,
-      kind: SESSION_MESSAGES_TAB_KIND,
-      priority: 'extension',
-      title: () => host.t('sidebar.title'),
-      guide: [{
-        id: 'messages',
-        commandId: SESSION_MESSAGES_COMMAND_ID,
-        order: 40,
+    try {
+      const disposeTab = typed.sidebarRightTabs.register({
+        id: SESSION_MESSAGES_TAB_ID,
+        kind: SESSION_MESSAGES_TAB_KIND,
+        priority: 'extension',
         title: () => host.t('sidebar.title'),
-        description: () => host.t('sidebar.guideDescription'),
-        icon: PluginSessionMessagesIcon,
-      }],
-    }), 'session-tools-client: right sidebar tab definition')
+        guide: [{
+          id: 'messages',
+          commandId: SESSION_MESSAGES_COMMAND_ID,
+          order: 40,
+          title: () => host.t('sidebar.title'),
+          description: () => host.t('sidebar.guideDescription'),
+          icon: PluginSessionMessagesIcon,
+        }],
+      })
+      if (typeof disposeTab === 'function') disposers.push(disposeTab)
 
-    typed.effect?.(() => typed.slots?.inject('sidebar.right.pane.tab', () => typed.slots?.register({
-      name: 'sidebar.right.pane.tab',
-      key: SESSION_MESSAGES_TAB_ID,
-      locale: host.namespace,
-      inject: (sessionId: SessionId) => {
-        // Optional services are read through `scope.get(...)` to respect strict Cordis inject boundaries.
-        const navigation = typed.get('uiWorkspace') as { openSession?: (id: SessionId) => void } | undefined
-        const workspaces = typed.get('workspaces') as { list?: ClientWorkspaceList } | undefined
-        const locale = typed.get('locale') as LocaleObservable | undefined
-        return {
-          sessionId,
-          chat: bindingOf(sessionId).target('chat'),
-          sessionsList: typed.sessions?.list,
-          workspacesList: workspaces?.list,
-          locale,
-          openSession: typeof navigation?.openSession === 'function'
-            ? (id: SessionId) => navigation.openSession?.(id)
-            : undefined,
+      let bodyRegDispose: (() => void) | undefined
+      const disposeBody = typed.slots?.inject('sidebar.right.pane.tab', () => {
+        const dispose = typed.slots?.register({
+          name: 'sidebar.right.pane.tab',
+          key: SESSION_MESSAGES_TAB_ID,
+          locale: host.namespace,
+          inject: (sessionId: SessionId) => {
+            // Optional services are read through `scope.get(...)` to respect strict Cordis inject boundaries.
+            const navigation = typed.get('uiWorkspace') as { openSession?: (id: SessionId) => void } | undefined
+            const workspaces = typed.get('workspaces') as { list?: ClientWorkspaceList } | undefined
+            const locale = typed.get('locale') as LocaleObservable | undefined
+            return {
+              sessionId,
+              chat: bindingOf(sessionId).target('chat'),
+              sessionsList: typed.sessions?.list,
+              workspacesList: workspaces?.list,
+              locale,
+              openSession: typeof navigation?.openSession === 'function'
+                ? (id: SessionId) => navigation.openSession?.(id)
+                : undefined,
+            }
+          },
+        }, SessionMessagesBody)
+        if (typeof dispose === 'function') {
+          const fn = dispose as () => void
+          bodyRegDispose = fn
+          return () => {
+            if (bodyRegDispose === fn) bodyRegDispose = undefined
+            fn()
+          }
         }
-      },
-    }, SessionMessagesBody)), 'session-tools-client: right sidebar tab body')
+        return dispose
+      })
+      disposers.push(() => {
+        const reg = bodyRegDispose
+        bodyRegDispose = undefined
+        if (typeof disposeBody === 'function') (disposeBody as () => void)()
+        reg?.()
+      })
 
-    typed.effect?.(() => typed.slots?.inject('sidebar.right.pane.tab.title', () => typed.slots?.register({
-      name: 'sidebar.right.pane.tab.title',
-      key: SESSION_MESSAGES_TAB_ID,
-      locale: host.namespace,
-    }, SessionMessagesTitle)), 'session-tools-client: right sidebar tab title')
+      let titleRegDispose: (() => void) | undefined
+      const disposeTitle = typed.slots?.inject('sidebar.right.pane.tab.title', () => {
+        const dispose = typed.slots?.register({
+          name: 'sidebar.right.pane.tab.title',
+          key: SESSION_MESSAGES_TAB_ID,
+          locale: host.namespace,
+        }, SessionMessagesTitle)
+        if (typeof dispose === 'function') {
+          const fn = dispose as () => void
+          titleRegDispose = fn
+          return () => {
+            if (titleRegDispose === fn) titleRegDispose = undefined
+            fn()
+          }
+        }
+        return dispose
+      })
+      disposers.push(() => {
+        const reg = titleRegDispose
+        titleRegDispose = undefined
+        if (typeof disposeTitle === 'function') (disposeTitle as () => void)()
+        reg?.()
+      })
 
-    if (typeof document !== 'undefined') {
-      typed.effect?.(mountSidebarMessagesStyle, 'session-tools-client: right sidebar tab styles')
+      if (typeof document !== 'undefined') {
+        const unmountStyle = mountSidebarMessagesStyle()
+        if (typeof unmountStyle === 'function') disposers.push(unmountStyle)
+      }
+
+      nativeDisposers = disposers
+      activeHost = 'native'
+      registeredWithLocale = host.isLocaleReady?.() ?? true
+      syncShortcut()
+    } catch {
+      disposeList(disposers)
+      nativeDisposers = []
     }
+  }
+
+  // When `locale` initializes asynchronously after `betterSidebar.registerTab`
+  // (e.g. Desktop's async locale bootstrap), re-publish the tab once so Better
+  // Sidebar's NativeGuide re-renders with localized copy instead of keeping the
+  // initial English fallback.
+  if (typeof host.onLocaleReady === 'function') {
+    const unsubLocale = host.onLocaleReady(() => {
+      if (disposed || registeredWithLocale) return
+      if (activeHost === 'better-sidebar' && betterSidebar !== undefined && betterSidebarCtx !== undefined) {
+        const bs = betterSidebar
+        const scope = betterSidebarCtx
+        disposeList(betterSidebarDisposers)
+        if (!registerBetterSidebarTab(bs, scope)) {
+          betterSidebar = undefined
+          activeHost = 'none'
+          tryActivateNative()
+        }
+      }
+    })
+    ;(ctx as TabScope).effect?.(() => () => { unsubLocale() }, 'session-tools-client: locale refresh for betterSidebar')
+  }
+
+  ctx.inject(['betterSidebar' as never, 'uiConversation', 'sessions'], (scope) => {
+    const typed = scope as TabScope
+    let active = true
+    const tryBind = (): void => {
+      if (disposed || !active) return
+      const candidate = typed.get('betterSidebar' as never)
+      if (!isBetterSidebarLike(candidate)) return
+      activateBetterSidebar(candidate, typed)
+    }
+    if (isBetterSidebarLike(typed.get('betterSidebar' as never))) {
+      tryBind()
+    } else if (typeof queueMicrotask === 'function') {
+      // Class fields on Service subclasses may finish initializing right after super().
+      queueMicrotask(tryBind)
+    } else {
+      void Promise.resolve().then(tryBind)
+    }
+    typed.effect?.(() => () => {
+      active = false
+      if (betterSidebarCtx === typed) betterSidebarCtx = undefined
+      if (activeHost === 'better-sidebar') {
+        teardownBetterSidebar()
+        tryActivateNative()
+      }
+    }, 'session-tools-client: betterSidebar tab adapter')
+  })
+
+  ctx.inject(['sidebarRightTabs', 'slots', 'uiConversation', 'sessions'], (scope) => {
+    const typed = scope as TabScope
+    nativeScope = typed
+    tryActivateNative()
+    typed.effect?.(() => () => {
+      if (nativeScope === typed) {
+        teardownNative()
+        nativeScope = undefined
+      }
+    }, 'session-tools-client: native right sidebar tab adapter')
+  })
+
+  ctx.inject(['sidebarRight'], (scope) => {
+    const typed = scope as ClientContext & {
+      effect?(execute: () => unknown, label?: string): unknown
+      sidebarRight?: SidebarRightService
+    }
+    const sr = typed.sidebarRight
+    if (typeof sr?.openTab !== 'function') return
+    sidebarRight = sr
+    syncShortcut()
+    typed.effect?.(() => () => {
+      if (sidebarRight === sr) {
+        sidebarRight = undefined
+        syncShortcut()
+      }
+    }, 'session-tools-client: sidebarRight shortcut target')
   })
 
   // Optional command / shortcut registration: no default keybinding so it never collides,
   // while letting users open the tab from the command palette or bind their own key.
-  ctx.inject(['shortcuts', 'sidebarRight', 'sidebarRightTabs'], (scope) => {
+  ctx.inject(['shortcuts'], (scope) => {
     const typed = scope as ClientContext & {
       effect?(execute: () => unknown, label?: string): unknown
       shortcuts?: ShortcutsService
-      sidebarRight?: SidebarRightService
     }
-    if (typeof typed.shortcuts?.register !== 'function' || typeof typed.sidebarRight?.openTab !== 'function') return
-
-    typed.effect?.(() => typed.shortcuts?.register({
-      id: SESSION_MESSAGES_COMMAND_ID,
-      label: () => host.t('sidebar.title'),
-      aliases: ['session messages', 'handoff messages', '会话消息'],
-      defaults: {},
-      regions: ['page', 'editable', 'terminal'],
-      modals: [],
-      resolve: ({ target: element }) => {
-        const sr = typed.sidebarRight
-        if (sr === undefined) return { status: 'blocked', reason: host.t('sidebar.shortcut.noSession') }
-        if (typeof sr.commandTarget === 'function' && typeof sr.openTabFromTarget === 'function') {
-          const target = sr.commandTarget(element)
-          if (target === undefined) return { status: 'blocked', reason: host.t('sidebar.shortcut.noSession') }
-          if (!host.isAvailable(target.sessionId)) {
-            return { status: 'blocked', reason: host.t('sidebar.shortcut.unavailable') }
-          }
-          return {
-            status: 'handled',
-            run: () => { sr.openTabFromTarget?.(SESSION_MESSAGES_TAB_KIND, target) },
-          }
-        }
-        return {
-          status: 'handled',
-          run: () => { sr.openTab(SESSION_MESSAGES_TAB_KIND) },
-        }
-      },
-    }), 'session-tools-client: right sidebar shortcut command')
+    if (typeof typed.shortcuts?.register !== 'function') return
+    shortcutsScope = typed
+    syncShortcut()
+    typed.effect?.(() => () => {
+      if (shortcutsScope === typed) {
+        shortcutsScope = undefined
+        syncShortcut()
+      }
+    }, 'session-tools-client: right sidebar shortcut command')
   })
+
+  ;(ctx as TabScope).effect?.(() => () => {
+    disposed = true
+    teardownBetterSidebar()
+    teardownNative()
+    shortcutsScope = undefined
+    sidebarRight = undefined
+    syncShortcut()
+  }, 'session-tools-client: right sidebar tab lifecycle')
 }
