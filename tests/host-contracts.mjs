@@ -328,6 +328,129 @@ try {
     assert.equal(createdViaExtra.cwd, sharedDir)
     assert.deepEqual(v04CreateCalls.at(-1), { workspaceId: 'ws-shared-2' })
     assert.equal(v04RegistryCreateCalls.length, 0)
+
+    // Omitted `cwd` from a Session residing in a 0.4 multi-directory / shared-directory Workspace
+    // inherits its owning `workspaceId` directly without collapsing via `registry.create(cwd)`,
+    // even if the calling Session header cwd was pointing at an attached directory.
+    const emitted = []
+    const warnLogs = []
+    let throwInListener = false
+    const eventTools = new Map()
+    apply({
+      ...gate,
+      logger: { warn: msg => warnLogs.push(msg) },
+      emit(event, payload) {
+        emitted.push({ event, payload })
+        if (throwInListener) throw new Error('subscriber boom')
+      },
+      tools: { register: tool => eventTools.set(tool.name, tool) },
+      sessions: { list: () => [], flush: async () => true },
+      sessionQuery: { listSessions: async () => v04Records },
+      agents: { get: () => undefined, list: () => [] },
+      get: name => name === 'workspaceRegistry'
+        ? {
+          archivedSessionIds: [],
+          environments: {
+            mainDirectory: id => {
+              const env = v04Environments.get(id)
+              if (env === undefined) throw new Error(`unknown env ${id}`)
+              return env.resources[0].path
+            },
+            get: id => v04Environments.get(id),
+          },
+          list: () => v04Workspaces,
+          resolveBySession: sid => v04Workspaces.find(w => w.sessionIds.includes(sid)),
+          create: async cwd => {
+            v04RegistryCreateCalls.push(cwd)
+            return { id: 'ws-shared-1' }
+          },
+        }
+        : undefined,
+      sessionController: {
+        create: async req => {
+          v04CreateCalls.push(req)
+          return { sessionId: `v04-evt-${v04CreateCalls.length}` }
+        },
+        fork: async req => ({ sessionId: `v04-fork-${req.sessionId}` }),
+        prompt: async req => {
+          v04PromptCalls.push(req)
+          return { accepted: true }
+        },
+      },
+    }, gate.config)
+
+    const inheritedMulti = await eventTools.get('session_create').execute(
+      { title: '同需求派生任务', message: '继续协作' },
+      {
+        ...exec,
+        callId: 'call-v04-inherit-multi',
+        agent: { session: { id: 'v04-s2', header: { id: 'v04-s2', createdAt: 20, cwd: extraDir } } },
+      },
+    )
+    assert.equal(inheritedMulti.cwd, sharedDir, 'omitted cwd aligns returned cwd with Workspace main directory')
+    assert.deepEqual(v04CreateCalls.at(-1), { workspaceId: 'ws-shared-2' })
+    assert.equal(v04RegistryCreateCalls.length, 0, 'inheriting 0.4 Workspace skips registry.create(cwd)')
+    const createdEvt = emitted.at(-1)
+    assert.equal(createdEvt.event, 'session-tools/session-created')
+    assert.equal(createdEvt.payload.fromSessionId, 'v04-s2')
+    assert.equal(createdEvt.payload.toSessionId, inheritedMulti.sessionId)
+    assert.equal(createdEvt.payload.title, '同需求派生任务')
+    assert.equal(createdEvt.payload.workspaceId, 'ws-shared-2')
+    assert.equal(createdEvt.payload.cwd, sharedDir)
+    assert.equal(typeof createdEvt.payload.createdAt, 'number')
+
+    // Explicit `cwd` still respects the caller-requested directory and emits its real cwd.
+    const explicitSubdir = await eventTools.get('session_create').execute(
+      { cwd: extraDir, title: '子目录任务', message: '改文档' },
+      {
+        ...exec,
+        callId: 'call-v04-explicit-dir',
+        agent: { session: { id: 'v04-s2', header: { id: 'v04-s2', createdAt: 20, cwd: sharedDir } } },
+      },
+    )
+    assert.equal(explicitSubdir.cwd, extraDir)
+    assert.equal(v04RegistryCreateCalls.at(-1), extraDir)
+    const explicitEvt = emitted.at(-1)
+    assert.equal(explicitEvt.event, 'session-tools/session-created')
+    assert.equal(explicitEvt.payload.cwd, extraDir)
+    assert.equal(explicitEvt.payload.workspaceId, 'ws-shared-1')
+
+    // `forkFrom` resolves source Workspace id and emits `session-tools/session-created`.
+    const forkedEvtRes = await eventTools.get('session_create').execute(
+      { forkFrom: 'self', title: '分叉探索', message: '试方案 B' },
+      {
+        ...exec,
+        callId: 'call-v04-fork',
+        agent: { session: { id: 'v04-s2', header: { id: 'v04-s2', createdAt: 20, cwd: sharedDir } } },
+      },
+    )
+    assert.equal(forkedEvtRes.sessionId, 'v04-fork-v04-s2')
+    const forkEvt = emitted.at(-1)
+    assert.equal(forkEvt.event, 'session-tools/session-created')
+    assert.equal(forkEvt.payload.fromSessionId, 'v04-s2')
+    assert.equal(forkEvt.payload.toSessionId, 'v04-fork-v04-s2')
+    assert.equal(forkEvt.payload.workspaceId, 'ws-shared-2')
+
+    // `session_send` emits `session-tools/message-sent` on accepted delivery, and a throwing subscriber
+    // is isolated with a warning instead of failing the tool call.
+    throwInListener = true
+    const sentWithEvt = await eventTools.get('session_send').execute(
+      { target: 'v04-rewind', message: '同步进展', reply: true },
+      {
+        ...exec,
+        callId: 'call-v04-send-evt',
+        agent: { session: { id: 'v04-s2', header: { id: 'v04-s2', createdAt: 20, cwd: sharedDir } } },
+      },
+    )
+    assert.equal(sentWithEvt.status, 'accepted')
+    const sentEvt = emitted.at(-1)
+    assert.equal(sentEvt.event, 'session-tools/message-sent')
+    assert.equal(sentEvt.payload.fromSessionId, 'v04-s2')
+    assert.equal(sentEvt.payload.toSessionId, 'v04-rewind')
+    assert.equal(sentEvt.payload.reply, true)
+    assert.equal(typeof sentEvt.payload.sentAt, 'number')
+    assert.equal(warnLogs.length, 1)
+    assert.match(warnLogs[0], /session-tools\/message-sent.*subscriber boom/)
   } finally {
     rmSync(v04Root, { recursive: true, force: true })
   }

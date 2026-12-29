@@ -34,6 +34,24 @@ export const name = 'session-tools'
 
 export const inject = ['tools', 'sessionController', 'sessionQuery', 'sessions', 'agents']
 
+/** Payload emitted on `session-tools/session-created` after `session_create` spawns and hands off a Session. */
+export interface SessionToolsCreatedEvent {
+  readonly fromSessionId: string
+  readonly toSessionId: string
+  readonly title?: string
+  readonly workspaceId: string
+  readonly cwd: string
+  readonly createdAt: number
+}
+
+/** Payload emitted on `session-tools/message-sent` after `session_send` receives an accepted delivery receipt. */
+export interface SessionToolsMessageSentEvent {
+  readonly fromSessionId: string
+  readonly toSessionId: string
+  readonly reply: boolean
+  readonly sentAt: number
+}
+
 declare module '@deepseek-ai/cordis' {
   interface Events {
     /**
@@ -49,6 +67,18 @@ declare module '@deepseek-ai/cordis' {
      * @mode emit
      */
     'loader/volatile-update'(paths: readonly (readonly string[])[]): void
+    /**
+     * `session_create` created a new Session and submitted its opening handoff message.
+     * @mode emit
+     * @param event - lineage, Workspace, and working directory of the created Session.
+     */
+    'session-tools/session-created'(event: SessionToolsCreatedEvent): void
+    /**
+     * `session_send` delivered a message accepted by the target Session.
+     * @mode emit
+     * @param event - sender, recipient, and reply-request metadata.
+     */
+    'session-tools/message-sent'(event: SessionToolsMessageSentEvent): void
   }
 }
 
@@ -261,6 +291,7 @@ interface WorkspaceRegistryLike {
   list?(): readonly WorkspaceLike[]
   get?(id: string): WorkspaceLike | undefined
   resolveByPath?(path: string): Promise<unknown>
+  resolveBySession?(sessionId: string): WorkspaceLike | undefined
 }
 
 /** One requested model route, exactly as the caller spelled it. */
@@ -771,6 +802,14 @@ export function apply(ctx: Context, config: Config): void {
       })
       const requestId = typeof input.requestId === 'string' && input.requestId.trim() !== '' ? input.requestId.trim() : `session-send:${facts.callId}:${header.id}`
       const receipt = await deliverToSession(ctx, facts, header.id, body, { mode, requestId })
+      if (receipt.status === 'accepted' && senderId !== undefined) {
+        emitSessionToolsEvent(ctx, 'session-tools/message-sent', {
+          fromSessionId: senderId,
+          toSessionId: header.id,
+          reply: input.reply === true,
+          sentAt: Date.now(),
+        })
+      }
       return { sessionId: header.id, title, mode, delivery: 'user', requestId, ...receipt }
     },
   })
@@ -948,6 +987,8 @@ export function apply(ctx: Context, config: Config): void {
       let created: { readonly sessionId: string }
       let cwd: string | undefined
       let forkedFrom: string | undefined
+      let workspaceId: string | undefined
+      const registry = ctx.get('workspaceRegistry') as WorkspaceRegistryLike | undefined
 
       if (forkFromRaw !== '') {
         const forkHost = ctx.sessionController as unknown as SessionForkHost
@@ -992,17 +1033,31 @@ export function apply(ctx: Context, config: Config): void {
           sessionId: forkedFrom,
           ...(forkAtSeq === undefined ? {} : { atSeq: forkAtSeq }),
         })
+        workspaceId = resolveSessionWorkspace(registry, created.sessionId)?.id
+          ?? resolveSessionWorkspace(registry, forkedFrom)?.id
       } else {
-        // Omitted cwd inherits the calling Session's directory. Passing nothing
-        // through would let the controller fall back to the profile directory,
-        // which puts the new Session in the wrong workspace (or none at all).
-        let workspaceId: string | undefined
+        // Omitted cwd inherits the calling Session's environment-backed
+        // Workspace on DSH 0.4+ (preserving multi-directory and shared-directory
+        // Workspaces) or falls back to the calling Session's directory. Passing
+        // nothing through would let the controller fall back to the profile
+        // directory, which puts the new Session in the wrong workspace (or none at all).
         if (requested !== '') {
           const resolvedTarget = await resolveCreateDirectory(ctx, facts, requested)
           cwd = resolvedTarget.cwd
           workspaceId = resolvedTarget.workspaceId
         } else {
-          cwd = facts.agent?.session?.header?.cwd
+          const callingWorkspace = registry?.environments !== undefined
+            ? resolveSessionWorkspace(registry, senderId)
+            : undefined
+          const isEnvironmentBacked = callingWorkspace !== undefined
+            && typeof callingWorkspace.id === 'string' && callingWorkspace.id !== ''
+            && typeof callingWorkspace.defaultEnvironmentId === 'string' && callingWorkspace.defaultEnvironmentId !== ''
+          if (isEnvironmentBacked) {
+            workspaceId = callingWorkspace.id
+            cwd = workspaceMainDirectory(registry, callingWorkspace) ?? facts.agent?.session?.header?.cwd
+          } else {
+            cwd = facts.agent?.session?.header?.cwd
+          }
           if (cwd !== undefined && !await directoryExists(cwd)) {
             throw new Error(`Session directory "${cwd}" does not exist`)
           }
@@ -1011,9 +1066,9 @@ export function apply(ctx: Context, config: Config): void {
         // the new Session joins that Workspace and appears in the sidebar. A
         // Session created with a bare `cwd` belongs to no Workspace and stays
         // outside every grouped list. When an environment-backed Workspace was
-        // uniquely matched by name, pass its workspaceId directly so shared-
-        // directory Workspaces do not collapse onto the first registry entry.
-        const registry = ctx.get('workspaceRegistry') as WorkspaceRegistryLike | undefined
+        // uniquely matched by name or inherited from the calling Session, pass
+        // its workspaceId directly so shared-directory or multi-directory
+        // Workspaces do not collapse onto a single-directory registry entry.
         if (workspaceId === undefined && cwd !== undefined && registry !== undefined) {
           try {
             workspaceId = (await registry.create(cwd)).id
@@ -1066,6 +1121,22 @@ export function apply(ctx: Context, config: Config): void {
       }
 
       const receipt = await deliverToSession(ctx, facts, created.sessionId, body, { mode: 'queue', requestId })
+
+      if (senderId !== undefined) {
+        const resolvedWorkspaceId = workspaceId
+          ?? resolveSessionWorkspace(registry, created.sessionId)?.id
+          ?? (forkedFrom === undefined ? undefined : resolveSessionWorkspace(registry, forkedFrom)?.id)
+          ?? ''
+        const effectiveCwd = cwd ?? agent?.session?.header?.cwd ?? ''
+        emitSessionToolsEvent(ctx, 'session-tools/session-created', {
+          fromSessionId: senderId,
+          toSessionId: created.sessionId,
+          ...(title === undefined ? {} : { title }),
+          workspaceId: resolvedWorkspaceId,
+          cwd: effectiveCwd,
+          createdAt: Date.now(),
+        })
+      }
 
       return {
         sessionId: created.sessionId,
@@ -1633,6 +1704,71 @@ async function directoryExists(path: string): Promise<boolean> {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT' || (error as NodeJS.ErrnoException).code === 'ENOTDIR') return false
     throw error
   }
+}
+
+/**
+ * Emit a plugin lifecycle event without letting a missing `emit` surface (minimal
+ * test doubles) or a throwing subscriber interrupt tool completion.
+ * @param ctx - Host context.
+ * @param event - Cordis event name.
+ * @param payload - structured event payload.
+ */
+function emitSessionToolsEvent(
+  ctx: Context,
+  event: 'session-tools/session-created',
+  payload: SessionToolsCreatedEvent,
+): void
+function emitSessionToolsEvent(
+  ctx: Context,
+  event: 'session-tools/message-sent',
+  payload: SessionToolsMessageSentEvent,
+): void
+function emitSessionToolsEvent(
+  ctx: Context,
+  event: 'session-tools/session-created' | 'session-tools/message-sent',
+  payload: SessionToolsCreatedEvent | SessionToolsMessageSentEvent,
+): void {
+  if (typeof ctx.emit !== 'function') return
+  try {
+    if (event === 'session-tools/session-created') {
+      ctx.emit(event, payload as SessionToolsCreatedEvent)
+    } else {
+      ctx.emit(event, payload as SessionToolsMessageSentEvent)
+    }
+  } catch (error: unknown) {
+    ctx.logger?.warn?.(
+      `session-tools: listener for "${event}" threw: `
+      + `${error instanceof Error ? error.message : String(error)}`,
+    )
+  }
+}
+
+/**
+ * Resolve the Workspace currently owning `sessionId`, preferring
+ * `registry.resolveBySession` and falling back to scanning `workspace.sessionIds`.
+ * @param registry - optional Workspace registry.
+ * @param sessionId - Session id to locate.
+ * @returns owning Workspace, or undefined when not registered.
+ */
+function resolveSessionWorkspace(
+  registry: WorkspaceRegistryLike | undefined,
+  sessionId: string | undefined,
+): WorkspaceLike | undefined {
+  if (registry === undefined || sessionId === undefined || sessionId === '') return undefined
+  if (typeof registry.resolveBySession === 'function') {
+    try {
+      const direct = registry.resolveBySession(sessionId)
+      if (direct !== undefined) return direct
+    } catch {
+      // Fall through to scanning registered Workspaces.
+    }
+  }
+  for (const workspace of safeWorkspaceList(registry)) {
+    if (Array.isArray(workspace.sessionIds) && workspace.sessionIds.includes(sessionId)) {
+      return workspace
+    }
+  }
+  return undefined
 }
 
 /**
